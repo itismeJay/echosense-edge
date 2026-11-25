@@ -154,7 +154,39 @@ def backend_base_url_from_environment(environ=None):
     ).strip().rstrip("/")
 
 
-API_URL = backend_base_url_from_environment()
+def select_backend_url(primary, fallback, resolve=None, attempts=3, wait=2.0,
+                       sleep=None):
+    """Keep `primary` (e.g. http://mac.local:8000, mDNS follows hotspot IP
+    changes) while its host resolves; else use ECHOSENSE_BACKEND_FALLBACK_URL.
+    Without a fallback nothing is looked up."""
+
+    fallback = str(fallback or "").strip().rstrip("/")
+    if not fallback or not primary:
+        return primary
+    from urllib.parse import urlsplit
+    import socket
+    import time
+
+    host = urlsplit(primary).hostname
+    if not host:
+        return fallback
+    resolve = resolve or socket.getaddrinfo
+    sleep = sleep or time.sleep
+    for attempt in range(attempts):
+        try:
+            resolve(host, None)
+            return primary
+        except OSError:
+            if attempt + 1 < attempts:
+                sleep(wait)
+    print(f"[CONFIG] backend_host_unresolved={host} using_fallback=true")
+    return fallback
+
+
+API_URL = select_backend_url(
+    backend_base_url_from_environment(),
+    os.environ.get("ECHOSENSE_BACKEND_FALLBACK_URL"),
+)
 
 
 def device_credentials_from_environment(environ=None):
