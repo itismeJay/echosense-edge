@@ -65,6 +65,8 @@ _REQUIRED_PAYLOAD_FIELDS = frozenset({
     "test_mode",
 })
 _OPTIONAL_PAYLOAD_FIELDS = frozenset({
+    "action_needed",
+    "action_needed_reason",
     "confidence",
     "direct_address_evidence",
     "language_confidence",
@@ -684,6 +686,23 @@ def build_alert_payload_v2(
     # (AlertCreate is extra="forbid": ECHOSENSE_ALERT_NEEDS_REVIEW_FIELD=true).
     if "needs_review:true" in supporting and _env_flag("ECHOSENSE_ALERT_NEEDS_REVIEW_FIELD"):
         payload["needs_review"] = True
+    # A8 action needed: always in supporting_evidence ("action_needed:true",
+    # "action_needed_reason:..."); top-level fields only once the backend
+    # accepts them (ECHOSENSE_ALERT_ACTION_NEEDED_FIELD=true). Never on a
+    # needs_review alert.
+    if (
+        "action_needed:true" in supporting
+        and "needs_review:true" not in supporting
+        and _env_flag("ECHOSENSE_ALERT_ACTION_NEEDED_FIELD")
+    ):
+        payload["action_needed"] = True
+        reason = next(
+            (item.split(":", 1)[1] for item in evidence["supporting_evidence"]
+             if item.startswith("action_needed_reason:")),
+            "",
+        )
+        if reason:
+            payload["action_needed_reason"] = reason[:200]
     laughter_context = _laughter_context(
         tone_context,
         bool(supporting & {

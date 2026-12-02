@@ -46,6 +46,19 @@ After the word rules, an alert a word already opened can move one level:
 Threats, self-harm and extortion stay HIGH; slurs keep their own rules;
 uncertain/review matches and phrases held as not aimed are not changed.
 
+## Action needed (detection/action_needed.py)
+
+A finalized alert gets `action_needed` with a short reason when it holds
+threat, self-harm or extortion words ("threat", "self-harm", "extortion"), a
+HIGH slur ("slur aimed or repeated"), or it is the 2nd+ HIGH alert from this
+box within `ECHOSENSE_ACTION_REPEAT_WINDOW_MIN` minutes ("repeated HIGH x3 in
+10 min"). It never changes whether an alert is sent or its level, and
+needs_review alerts never get it. It travels as `action_needed:true` and
+`action_needed_reason:<reason>` in `severity_evidence.supporting_evidence`;
+top-level `action_needed` (bool) and `action_needed_reason` (string <= 200)
+are sent only with `ECHOSENSE_ALERT_ACTION_NEEDED_FIELD=true`, once the
+backend accepts them.
+
 ## Compatibility
 
 The edge uses `LOW`, `MEDIUM`, and `HIGH` internally. The current production API

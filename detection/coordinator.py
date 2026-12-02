@@ -13,6 +13,7 @@ from uuid import uuid4
 from audio.shared_source import AudioFrame, RollingAudioBuffer
 from audio.waveform import get_waveform_snapshot_float32
 from config import DetectionRuntimeConfig
+from detection import action_needed
 from detection.evidence import AcousticEvidence, FinalizedIncident, TextEvidence
 from detection.fusion import (
     fuse_event_evidence,
@@ -91,6 +92,8 @@ class EventCoordinator:
         self._duplicate_count = 0
         self._acoustic_only_burst = False
         self._closed = False
+        # A8: HIGH alerts from this box, for "repeated HIGH" action_needed.
+        self._action_tracker = action_needed.RepeatedHighTracker()
 
     @property
     def active_incident(self):
@@ -468,6 +471,19 @@ class EventCoordinator:
                 f"reasons={','.join(fusion.reasons)}"
             )
             return None
+        action_reasons = action_needed.decide(
+            fusion.level, fusion.term_categories, fusion.supporting_evidence,
+            self._action_tracker, final_monotonic,
+        )
+        # Markers first so an over-long evidence list never summarizes them away.
+        supporting_evidence = tuple(dict.fromkeys(
+            action_needed.evidence(action_reasons) + tuple(fusion.supporting_evidence)
+        ))
+        if action_reasons:
+            print(
+                f"[ACTION_NEEDED] event={active.event_id} severity={fusion.level} "
+                f"reason=\"{', '.join(action_reasons)}\""
+            )
         pcm = active.audio_context.snapshot()
         waveform = (
             tuple(get_waveform_snapshot_float32(
@@ -490,7 +506,7 @@ class EventCoordinator:
             severity=fusion.level,
             severity_reasons=fusion.reasons,
             term_categories=fusion.term_categories,
-            supporting_evidence=fusion.supporting_evidence,
+            supporting_evidence=supporting_evidence,
             confidence=fusion.confidence,
             waveform_snapshot=waveform,
             summary=fusion.summary,
