@@ -1519,11 +1519,13 @@ categories:
           - piste imong mama
           - animal imong mama
           - imong mama yawa
+        # Bare "imong mama" is everyday talk ("kumusta na imong mama?"); it
+        # counts only with an insult (A4 v5: expression_only).
         end_only:
-          - imong mama          # "imong mama nagtawag" = your mom is calling
           - imong mama oy
         everyday:
           - imong mama nagtawag nimo
+          - kumusta na imong mama
           - unsay problema sa number tres
           - unsa may problema sa imong computer
 

@@ -227,6 +227,9 @@ class TextEvidence:
     # Same device: a similar insult seen 3+ times within 10 minutes (this one
     # included). Raises severity one level in fusion.
     pattern_repeated: bool = False
+    # How often that family was seen in the window (this one included); the
+    # A4 v5 trigger rules use it (directed_hostile 2+, repeated 3+).
+    pattern_repeat_count: int = 0
     # An explicit game/story word (ML, chess, laro, kwento, movie...) in this
     # utterance or the previous turns of the last 60 s.
     game_story_context: bool = False

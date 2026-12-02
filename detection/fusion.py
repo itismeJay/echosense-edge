@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from config import DetectionRuntimeConfig
 from detection import school_policy
-from detection.evidence import AcousticEvidence, TextEvidence
+from detection.evidence import LLM_HARMFUL_LABELS, AcousticEvidence, TextEvidence
 from detection.llm_semantic import (
     BANTER_LABELS,
     BANTER_MIN_CONFIDENCE,
@@ -326,6 +326,7 @@ def _fuse_meaning_only(text_item, acoustic_evidence, config, others=()):
         vote,
         summary,
         bool([item for item in linked if item.qualifies_to_open]),
+        None,
     )
 
 
@@ -352,8 +353,29 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
         angry_cues=vote.loud_cues,
         # Loud/YAMNet-only windows are recorded, never used as aggression.
         acoustic_aggressive=bool(linked_qualifying),
+        repeat_count=getattr(text_item, "pattern_repeat_count", 0),
     )
+    hold = decision.hold
+    judgement = text_item.llm
+    if hold and (
+        judgement is not None and judgement.ok
+        and judgement.label in LLM_HARMFUL_LABELS and judgement.targeted
+        and meaning_only_severity(judgement.label, judgement.confidence)
+    ):
+        # The v5 rule was not met, but Claude reads a targeted insult/threat.
+        hold = None
     level = decision.level
+    if (
+        hold is None and level == LOW
+        and decision.context_downgrade in ("self_directed", "about_object")
+        and not (
+            judgement is not None and judgement.ok
+            and judgement.label in LLM_HARMFUL_LABELS and judgement.targeted
+        )
+    ):
+        # "Bogo ko uy", "Yawa, nahulog akong lapis", "This stupid pencil
+        # broke": about oneself, us or a thing. Logged, not sent (A4 v5 safe).
+        hold = f"context_held:{decision.context_downgrade}"
     reasons = list(decision.reasons)
     summary = decision.summary
     if fuzzy_only(text_item) and level != LOW:
@@ -391,6 +413,7 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
         vote,
         summary,
         bool(linked_qualifying),
+        hold,
     )
 
 
@@ -429,13 +452,15 @@ def fuse_event_evidence(
     if qualifying_text:
         level = None
         targeted_count = _targeted_utterances(qualifying_text)
+        holds = []
         for item in qualifying_text:
             (
                 item_level, item_reasons, item_supporting, item_categories,
-                vote, item_summary, linked,
+                vote, item_summary, linked, item_hold,
             ) = _fuse_text(
                 item, acoustic_evidence, targeted_count, config, text_evidence,
             )
+            holds.append(item_hold)
             any_linked = any_linked or linked
             if level is None or SEVERITY_ORDER[item_level] > SEVERITY_ORDER[level]:
                 level = item_level
@@ -450,6 +475,13 @@ def fuse_event_evidence(
             corroborated = corroborated or vote.angry_tone
         if qualifying_acoustic and not any_linked:
             supporting.append("unlinked_acoustic_evidence_ignored")
+        if all(holds):
+            # Only A4 v5 phrases whose trigger rule is not met ("repeated"
+            # heard once, "directed" with no one aimed at): logged, not sent.
+            deliver = False
+            level = LOW
+            summary = "Phrase heard, trigger rule not met: not sent"
+            reasons.extend(dict.fromkeys(holds))
         review = [item.review_reasons for item in qualifying_text]
         if all(review):
             # Every opening utterance is uncertain: dashboard review, no push.

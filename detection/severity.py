@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import re
 from typing import Iterable
 
+from detection import lexicon_v5
 from detection.lexicon import (
     LEXICON,
     REQUEST as _LEX_REQUEST,
@@ -277,6 +278,8 @@ DESCRIPTIVE_TERMS = frozenset(LOW_RISK_MONITORED_TERMS | {
     "pikon",
     "sipsip",
     "pabibo",
+    # "Shut up! No way, you won?" is surprise, not an attack.
+    "shut up",
     "papansin",
     "kuripot",
     # Everyday phrases ("walay kwarta ko", "ayaw ug duol sa kalayo",
@@ -361,6 +364,13 @@ _DIRECT_TARGET_TOKENS = frozenset({
     "yours",
     "ur",
     "u",
+    # Tagalog "ka/mo/kayo" + linker: "wala kang tatay", "ang baho mong paa".
+    "kang",
+    "mong",
+    "kayong",
+    # A4 v5 _meta.directed_markers: "said TO or ABOUT a person".
+    "siya",
+    "niya",
     "classmate",
 })
 
@@ -388,6 +398,11 @@ _SELF_DIRECTED_TOKENS = frozenset({
     "akin", "aking", "sarili",
     # English
     "i'm", "im", "me", "myself",
+    # "We/us/our" (A4 v5 safe sentences: "Buang-buang ra ta, hahaha",
+    # "Gago, ang galing ng laro natin!"): about the group, not aimed.
+    "ta", "kita", "nato", "ato", "atong", "natong", "kami", "namo",
+    "among", "natin", "tayo", "atin", "ating", "namin",
+    "we", "us", "our", "we're",
 })
 _SELF_DIRECTED_SEQUENCES = (("i", "am"),)
 _NEGATION_TOKENS = frozenset({
@@ -408,6 +423,10 @@ _OBJECT_NOUNS = frozenset({
     "phone", "computer", "app", "wifi", "internet", "signal", "book",
     "laro", "tanong", "pagsusulit", "sagot", "aralin", "takdang",
     "dula", "pangutana", "libro", "kanta",
+    # School things (A4 v5: "This stupid pencil broke").
+    "pencil", "lapis", "pen", "ballpen", "paper", "papel", "notebook",
+    "eraser", "ruler", "bag", "chair", "table", "lamesa", "door", "pultahan",
+    "printer", "laptop", "cellphone", "selpon", "ball", "bola",
 })
 _WORD_PATTERN = re.compile(r"[^\W_]+(?:'[^\W_]+)?", re.UNICODE)
 
@@ -453,6 +472,11 @@ def _normalize_term(value: object) -> str:
 _YOUR_FORMS = frozenset({"imong", "imo", "nimo", "inyong", "inyo", "ninyo", "niyo"})
 
 
+_EXCLAMATION_STARTERS = frozenset({
+    "hala", "uy", "oy", "hoy", "ay", "wow", "grabe", "abi", "ambot", "sus",
+})
+
+
 def _target_tokens(tokens) -> set:
     """Target words, except the exclamative "ka" in "ka itom sa langit"
     (how dark the sky): "ka ADJ sa/ang X" where X is not "your"."""
@@ -464,6 +488,10 @@ def _target_tokens(tokens) -> set:
             continue
         if (
             token == "ka"
+            # Exclamative only at the start ("Ka itom sa langit!", "Hala, ka
+            # init sa adlaw"); after a verb it is "you": "Pinulot ka lang sa
+            # basurahan".
+            and (index == 0 or tokens[index - 1] in _EXCLAMATION_STARTERS)
             and index + 2 < len(tokens)
             and tokens[index + 2] in ("sa", "ang")
             and (index + 3 >= len(tokens) or tokens[index + 3] not in _YOUR_FORMS)
@@ -485,26 +513,35 @@ def has_direct_target_evidence(transcript: object, terms: Iterable[object] = ())
     raw_tokens = _tokens(transcript)
     if not raw_tokens:
         return False
-    # Distance ignores intensifiers ("you're such a fucking idiot"); the
-    # exclamative check in _target_tokens still sees the original order.
-    tokens = tuple(token for token in raw_tokens if token not in _TARGET_FILLERS)
-    spans = []
+    term_token_lists = []
     for term in (_normalize_term(item) for item in terms or ()):
         term_tokens = tuple(
             token for token in _tokens(term) if token not in _TARGET_FILLERS
         ) if term else ()
         if term_tokens:
-            spans.extend(
-                (index, index + len(term_tokens))
-                for index in _sequence_positions(tokens, term_tokens)
-            )
-    if not spans:
+            term_token_lists.append(term_tokens)
+    found_any = False
+    # The window never crosses a sentence: in "Shut up! No way, you won?"
+    # the "you" is not aimed at "shut up".
+    for sentence in _SENTENCE_SPLIT.split(str(transcript or "")):
+        # Distance ignores intensifiers ("you're such a fucking idiot"); the
+        # exclamative check in _target_tokens still sees the original order.
+        tokens = tuple(
+            token for token in _tokens(sentence) if token not in _TARGET_FILLERS
+        )
+        for term_tokens in term_token_lists:
+            for start in _sequence_positions(tokens, term_tokens):
+                found_any = True
+                end = start + len(term_tokens)
+                window = tokens[max(0, start - TARGET_WINDOW_TOKENS):end + TARGET_WINDOW_TOKENS]
+                if _target_tokens(window):
+                    return True
+    if not found_any:
         return bool(_target_tokens(raw_tokens))
-    for start, end in spans:
-        window = tokens[max(0, start - TARGET_WINDOW_TOKENS):end + TARGET_WINDOW_TOKENS]
-        if _target_tokens(window):
-            return True
     return False
+
+
+_SENTENCE_SPLIT = re.compile(r"[.!?;]+")
 
 
 def _tokens(text: object) -> tuple[str, ...]:
@@ -577,6 +614,9 @@ class SeverityDecision:
     term_categories: dict[str, tuple[str, ...]]
     supporting_evidence: tuple[str, ...]
     context_downgrade: str | None = None
+    # Set when only A4 v5 phrases matched and their trigger rule is not met
+    # (e.g. "repeated" heard once): logged locally, never sent.
+    hold: str | None = None
     # One plain-language line for teachers, e.g. "Insult aimed at someone,
     # said angrily (shouting detected)".
     summary: str = ""
@@ -613,7 +653,146 @@ _CONTEXT_SUMMARY = {
 }
 
 
+_V5_SUMMARY = {
+    lexicon_v5.ALWAYS: "Bullying phrase",
+    lexicon_v5.DIRECTED: "Bullying phrase aimed at someone",
+    lexicon_v5.DIRECTED_HOSTILE: "Hostile phrase aimed at someone",
+    lexicon_v5.REPEATED: "Phrase repeated 3+ times in 10 minutes",
+}
+
+
+_VOCATIVE_TOKENS = frozenset({"hoy", "hey", "oi", "oy hoy"})
+
+
+def _v5_outcome(item, term, tokens, transcript, *, targeted_any, angry_tone,
+                laughter_present, repeat_count):
+    """(status, level, reason) for one A4 v5 term: alert / review / hold."""
+
+    rule = item.rule
+    if rule == lexicon_v5.EXPRESSION_ONLY:
+        return "hold", LOW, "v5_hold:expression_only"
+    if rule == lexicon_v5.ALWAYS:
+        return "alert", item.level, "v5_rule:always"
+    if rule == lexicon_v5.REPEATED:
+        if repeat_count >= lexicon_v5.REPEATED_RULE_COUNT:
+            return "alert", item.level, "v5_rule:repeated_3x_10min"
+        return "hold", LOW, "v5_hold:repeated_needs_3x"
+    aimed = (
+        has_direct_target_evidence(transcript, [term]) or targeted_any
+        # Calling someone by it: "Hoy esmiringhoy!", "Hey fatso".
+        or bool(set(tokens) & _VOCATIVE_TOKENS)
+    ) and _context_downgrade(tokens, [term]) is None
+    if not aimed:
+        return "hold", LOW, f"v5_hold:{rule}_not_aimed"
+    if rule == lexicon_v5.DIRECTED:
+        return "alert", item.level, "v5_rule:directed"
+    if angry_tone:
+        return "alert", item.level, "v5_rule:directed_hostile_angry_tone"
+    if laughter_present:
+        return "alert", item.level, "v5_rule:directed_hostile_laughter"
+    if repeat_count >= lexicon_v5.HOSTILE_REPEAT_COUNT:
+        return "alert", item.level, "v5_rule:directed_hostile_repeated"
+    return "review", LOW, "v5_review:directed_hostile_no_hostility_cue"
+
+
 def calculate_severity(
+    monitored_terms: Iterable[object],
+    *,
+    transcript: object = "",
+    duration: float = 0.0,
+    repeated: bool = False,
+    acoustic_aggressive: bool = False,
+    laughter_present: bool = False,
+    strong_acoustic: bool = False,
+    angry_tone: bool = False,
+    angry_cues: Iterable[str] = (),
+    repeat_count: int = 0,
+) -> SeverityDecision:
+    """Existing policy plus the A4 v5 trigger rules (detection/lexicon_v5.py).
+
+    Terms the existing lists know go through ``_existing_severity``. New v5
+    terms follow their own rule; their mapped level is a floor when the rule
+    is met, LOW + needs_review for an aimed directed_hostile phrase without
+    a hostility cue, and ``hold`` (not sent) otherwise. ``repeat_count`` is
+    how often the same phrase was heard in the last 10 minutes (this one
+    included).
+    """
+
+    terms = tuple(dict.fromkeys(
+        term
+        for term in (_normalize_term(item) for item in monitored_terms or ())
+        if term
+    ))
+    kwargs = dict(
+        transcript=transcript, duration=duration, repeated=repeated,
+        acoustic_aggressive=acoustic_aggressive, laughter_present=laughter_present,
+        strong_acoustic=strong_acoustic, angry_tone=angry_tone, angry_cues=angry_cues,
+    )
+    v5_items = {term: lexicon_v5.meta(term) for term in terms}
+    v5_terms = [term for term, item in v5_items.items() if item is not None]
+    if not v5_terms:
+        return _existing_severity(terms, **kwargs)
+    existing = [term for term in terms if v5_items[term] is None]
+    tokens = _tokens(transcript)
+    targeted_any = bool(existing) and has_direct_target_evidence(transcript, existing)
+    outcomes = {
+        term: _v5_outcome(
+            v5_items[term], term, tokens, transcript,
+            targeted_any=targeted_any, angry_tone=angry_tone,
+            laughter_present=laughter_present,
+            repeat_count=max(int(repeat_count or 0), 2 if repeated else 0),
+        )
+        for term in v5_terms
+    }
+    base = _existing_severity(existing, **kwargs) if existing else None
+    active = [term for term in v5_terms if outcomes[term][0] != "hold"]
+
+    reasons = list(base.reasons) if base else []
+    supporting = list(base.supporting_evidence) if base else []
+    categories = dict(base.term_categories) if base else {}
+    level = base.level if base else LOW
+    summary = base.summary if base else ""
+    reasons.extend(outcomes[term][2] for term in v5_terms)
+    for term in active:
+        item = v5_items[term]
+        status, term_level, _reason = outcomes[term]
+        category = f"v5_{item.category}"
+        categories[category] = tuple(dict.fromkeys(categories.get(category, ()) + (term,)))
+        supporting.append(f"category:{item.category}")
+        if isinstance(item, lexicon_v5.V5Phrase):
+            supporting.append(f"term_source:{item.source}"[:120])
+            supporting.append(f"term_lang:{item.lang}")
+            if item.action:
+                supporting.append(item.action)
+        else:
+            supporting.append(f"v5_pattern:{item.id}")
+            supporting.append("term_source:draft")
+            if item.severity >= 5 or item.category == "self_harm":
+                supporting.append(lexicon_v5.SELF_HARM_ACTION)
+        if status == "review":
+            supporting.append("needs_review:true")
+        if SEVERITY_ORDER[term_level] > SEVERITY_ORDER[level] or not summary:
+            summary = (
+                "Possible bullying phrase, needs review" if status == "review"
+                else _V5_SUMMARY.get(item.rule, "Bullying phrase")
+            )
+        level = max_severity(level, term_level)
+    hold = None
+    if base is None and not active:
+        hold = next(outcomes[term][2] for term in v5_terms)
+        summary = "Phrase heard, trigger rule not met: not sent"
+    return SeverityDecision(
+        level=level,
+        reasons=tuple(dict.fromkeys(reasons)),
+        term_categories=categories,
+        supporting_evidence=tuple(dict.fromkeys(supporting)),
+        context_downgrade=base.context_downgrade if base else None,
+        summary=summary,
+        hold=hold,
+    )
+
+
+def _existing_severity(
     monitored_terms: Iterable[object],
     *,
     transcript: object = "",

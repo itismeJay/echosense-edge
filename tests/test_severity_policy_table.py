@@ -33,8 +33,6 @@ def run(transcript, *, shouted=False, tone=ANGRY_SHOUT):
 class SeverityPolicyTableTests(unittest.TestCase):
     TABLE = (
         ("bobo", False, LOW, "held_low:no_aggression"),
-        ("ang bobo ko", False, LOW, "held_low:self_directed"),
-        ("stupid game", False, LOW, "held_low:about_object"),
         ("bobo ka", False, MEDIUM, "promoted_by:direct_target_pattern"),
         ("TANGA!", True, MEDIUM, "promoted_by:angry_tone"),
         ("BOBO KA!", True, HIGH, "promoted_by:targeted_insult_angry_tone"),
@@ -50,6 +48,13 @@ class SeverityPolicyTableTests(unittest.TestCase):
                 self.assertEqual(finalized[0].severity, level)
                 self.assertIn(reason, finalized[0].severity_reasons)
                 self.assertTrue(finalized[0].severity_reasons)
+
+    def test_self_directed_and_object_words_are_not_sent(self):
+        # A4 v5 safe sentences: about oneself or a thing is logged, not sent.
+        for transcript in ("ang bobo ko", "stupid game"):
+            with self.subTest(transcript=transcript):
+                finalized, _immediate = run(transcript)
+                self.assertEqual(finalized, [])
 
     def test_kill_you_is_enqueued_immediately(self):
         _finalized, immediate = run("kill you")

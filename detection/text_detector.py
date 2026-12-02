@@ -526,6 +526,7 @@ class TextDetector:
             )
             reasons.append(DETECTED_BY_MEANING_REASON)
         pattern_repeated = False
+        pattern_repeat_count = 0
         if qualifies:
             # Same insult family only (lexicon root / canonical term); a
             # by-meaning alert repeats only with the same sentence.
@@ -535,9 +536,10 @@ class TextDetector:
                     judgement.label,
                     fields.get("match_text") or fields.get("transcript"),
                 )
-            pattern_repeated = self._repetition.repeated(
+            pattern_repeat_count = self._repetition.observe(
                 families, fields["observed_monotonic"],
             )
+            pattern_repeated = pattern_repeat_count >= self._repetition.threshold
         if judgement is not None and judgement.status == "fallback":
             reasons.append(f"semantic_fallback:{judgement.fallback_reason[:60]}")
         evidence = TextEvidence(**{
@@ -547,6 +549,7 @@ class TextDetector:
             "llm": judgement,
             "opened_by_meaning": opened_by_meaning,
             "pattern_repeated": pattern_repeated,
+            "pattern_repeat_count": pattern_repeat_count,
         })
         self.evidence_count += 1
         print(

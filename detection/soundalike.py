@@ -571,6 +571,15 @@ def _mishearing_tables():
 _MISHEARING_TABLES = _mishearing_tables()
 
 
+def add_mishearings(mapping) -> None:
+    """Add heard -> term rewrites (A4 v5 ASR spellings); existing entries win."""
+
+    global _MISHEARING_TABLES
+    for heard, term in dict(mapping).items():
+        MISHEARINGS.setdefault(heard, term)
+    _MISHEARING_TABLES = _mishearing_tables()
+
+
 # "gyudka" -> "gyud ka", "kaayomo" -> "kaayo mo": a particle joined to "you".
 _JOINED_PARTICLE = re.compile(
     r"^(gyud|jud|man|baya|kaayo|kaayu|kayo|ra|pud|sad)(ka|mo|ko)$"
