@@ -11,6 +11,12 @@ moves the level of an alert a word already opened:
        Laughter alone never lowers: aimed insult + laughter stays MEDIUM
        ("mocking with laughter") and gets the note "laughter heard — check
        if game or mocking".
+    A5 text banter cues in the same utterance ("joke lang", "biro lang",
+       char/charot/chos, lol, haha/hehe/hihi written out, "dula2 lang",
+       kidding, jk): -1 "possibly a game — check", also with Haiku off.
+       Not when Haiku labels it harmful (insult/threat/exclusion/shaming
+       >= 0.6), nor for angry tone + aimed, nor after Haiku's banter rule
+       already lowered it.
     A5 distress: the victim says stop/ayaw/tama na/hunong/undang/tigil na/
        stop it (a different utterance), crying, or another aimed insult in
        the same incident                          +1 with the reason
@@ -63,6 +69,21 @@ _EXTRA_REACTION = re.compile(r"\b(?:hunong|undang|tigil na|stop it)\b", re.IGNOR
 _BARE_AYAW = re.compile(
     r"^\W*(?:ayaw(?:\W+(?:na|uy|oy|ba|gud|sa))*\W*)+$", re.IGNORECASE,
 )
+
+
+# A5 text banter cues: the speaker says it is a joke (Bisaya/Tagalog/English).
+BANTER_TEXT_PATTERN = re.compile(
+    r"\b(?:(?:joke|biro|dula[\s-]?(?:2|dula)?|laro)\s+(?:lang|ra|ra\s+ni|lang\s+(?:to|ni|na|uy|oy))"
+    r"|joke\s+joke|char(?:ot|ing)?|chos|choz|lol|jk|j/k|(?:just\s+)?kidding|nagbibiro"
+    r"|(?:ha){2,}h?|(?:he){2,}h?|(?:hi){2,}h?)\b",
+    re.IGNORECASE,
+)
+HARMFUL_LABELS = frozenset({"insult", "threat", "exclusion", "shaming"})
+HARMFUL_MIN_CONFIDENCE = 0.6
+
+
+def has_banter_text(text) -> bool:
+    return bool(BANTER_TEXT_PATTERN.search(str(text or "")))
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +164,26 @@ def playful_signs(text_item):
     )
 
 
+def playful_text_signs(text_item, vote=None):
+    """A banter cue in the utterance's own words (works without Haiku)."""
+
+    text = getattr(text_item, "decision_text", "") or ""
+    if not has_banter_text(text):
+        return False
+    judgement = getattr(text_item, "llm", None)
+    if (
+        judgement is not None and judgement.ok
+        and judgement.label in HARMFUL_LABELS
+        and judgement.confidence >= HARMFUL_MIN_CONFIDENCE
+    ):
+        return False
+    if getattr(vote, "angry_tone", False) and is_targeted(
+        getattr(text_item, "decision_terms", ()), text,
+    ):
+        return False
+    return True
+
+
 def laughter_heard(vote, *, linked_laughter=False):
     return bool(linked_laughter or "yamnet" in getattr(vote, "laughter_sources", ()))
 
@@ -184,6 +225,9 @@ def adjust_level(
         distress_notes = distress_signs(text_item, others, crying=crying)
         if not distress_notes and not prior_distress:
             playful = playful_signs(text_item)
+            if not playful and playful_text_signs(text_item, vote):
+                playful = True
+                supporting.append("a5_banter_text")
             laughing = laughter_heard(vote, linked_laughter=linked_laughter)
         if playful:
             supporting.append("a5_playful_signs")

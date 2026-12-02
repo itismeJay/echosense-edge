@@ -259,7 +259,8 @@ class LexiconV5Tests(unittest.TestCase):
         self.assertEqual(heard("Amang ka?"), "MEDIUM")
         self.assertNotIn("needs_review:true", heard.last.supporting_evidence)
         # Laughter (mocking) stays MEDIUM; a repeat raises it to HIGH.
-        self.assertEqual(heard("Amang ka?", laughter=True), "MEDIUM")
+        # "haha" in the text is an A5 banter cue: one level down, still sent.
+        self.assertEqual(heard("Amang ka?", laughter=True), "LOW")
         self.assertEqual(heard("Amang ka?", times=2), "HIGH")
 
     def test_repeat_raises_only_once(self):

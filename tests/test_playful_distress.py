@@ -7,7 +7,7 @@ import os
 import unittest
 
 from detection.context_adjust import (
-    CRYING_NOTE, LAUGHTER_NOTE, PLAYFUL_REASON, REACTION_NOTE, REPEAT_NOTE, is_reaction,
+    CRYING_NOTE, LAUGHTER_NOTE, has_banter_text, PLAYFUL_REASON, REACTION_NOTE, REPEAT_NOTE, is_reaction,
 )
 from detection.evidence import LLMJudgement
 from detection.fusion import fuse_event_evidence
@@ -146,6 +146,67 @@ class CombinedCapTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ECHOSENSE_PLAYFUL_DISTRESS": "false"}):
             self.assertEqual(fuse(heard("bogo ka", tone=LAUGH)).level, "MEDIUM")
             self.assertEqual(fuse(heard("yawa"), heard("buang", at=1.0)).level, "LOW")
+
+
+class BanterTextTests(unittest.TestCase):
+    """A5 add-on: the speaker's own words say it is a joke (Haiku off)."""
+
+    def test_banter_cue_lowers_insult_one_level(self):
+        for text in ("Bogo ka haha joke lang", "Bogo ka haha, joke lang", "bogo ka char",
+                     "Bogo ka, dula2 lang", "Ang tanga mo, biro lang", "ang tanga mo charot",
+                     "You're so stupid, jk", "you're so stupid lol", "you're so stupid, just kidding"):
+            with self.subTest(text=text):
+                decision = fuse(heard(text))
+                self.assertEqual(decision.level, "LOW")
+                self.assertTrue(decision.deliver)
+                self.assertIn(PLAYFUL_REASON, decision.reasons)
+
+    def test_never_changes_if_an_alert_is_sent(self):
+        for text in ("bobo", "yawa", "bogo ka", "you're so stupid", "patyon tika", "bayot ka"):
+            for cue in (" joke lang", " haha", " lol", ", charot"):
+                with self.subTest(text=text, cue=cue):
+                    with mock.patch("detection.context_adjust.playful_text_signs", return_value=False):
+                        before = fuse(heard(text + cue)).deliver
+                    self.assertEqual(fuse(heard(text + cue)).deliver, before)
+        self.assertEqual(fuse(heard("bobo lol")).level, "LOW")
+
+    def test_cue_words(self):
+        for text in ("joke lang", "biro lang", "char", "charot", "chos", "lol", "haha",
+                     "hehehe", "hihi", "dula2 lang", "dula-dula lang", "kidding", "jk"):
+            self.assertTrue(has_banter_text(text), text)
+        for text in ("Bogo ka", "dula ta", "joke ni siya", "ha", "charger", "lola", "hihintayin"):
+            self.assertFalse(has_banter_text(text), text)
+
+    def test_threats_never_lowered(self):
+        for text in ("Patyon tika joke lang", "papatayin kita, biro lang",
+                     "i will kill you lol", "i will kill you, jk"):
+            with self.subTest(text=text):
+                self.assertEqual(fuse(heard(text)).level, "HIGH")
+
+    def test_aimed_slur_never_lowered(self):
+        self.assertEqual(fuse(heard("bayot ka joke lang")).level, "HIGH")
+
+    def test_distress_wins(self):
+        for text, reaction in (("Bogo ka joke lang", "tama na"),
+                               ("Ang tanga mo, biro lang", "tigil na"),
+                               ("You're so stupid, jk", "stop it")):
+            with self.subTest(text=text):
+                decision = fuse(heard(text), heard(reaction, at=1.0))
+                self.assertEqual(decision.level, "HIGH")
+                self.assertNotIn(PLAYFUL_REASON, decision.reasons)
+
+    def test_harmful_ai_label_blocks_cue(self):
+        decision = fuse(heard("bogo ka joke lang", llm=judged("insult", 0.8)))
+        self.assertEqual(decision.level, "MEDIUM")
+
+    def test_angry_aimed_blocks_cue(self):
+        from tests.tone_helpers import ANGRY_SHOUT
+        self.assertEqual(fuse(heard("bogo ka joke lang", tone=ANGRY_SHOUT)).level, "HIGH")
+
+    def test_one_level_total_with_loudness_and_ai_banter(self):
+        self.assertEqual(fuse(heard("bogo ka joke lang", tone=SOFT)).level, "LOW")
+        self.assertEqual(fuse(heard("bogo ka joke lang", tone=LOUD)).level, "MEDIUM")
+        self.assertEqual(fuse(heard("bogo ka joke lang", llm=judged("banter"))).level, "LOW")
 
 
 if __name__ == "__main__":
