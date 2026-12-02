@@ -154,7 +154,7 @@ class BanterTextTests(unittest.TestCase):
     def test_banter_cue_lowers_insult_one_level(self):
         for text in ("Bogo ka haha joke lang", "Bogo ka haha, joke lang", "bogo ka char",
                      "Bogo ka, dula2 lang", "Ang tanga mo, biro lang", "ang tanga mo charot",
-                     "You're so stupid, jk", "you're so stupid lol", "you're so stupid, just kidding"):
+                     "You're so stupid, jk", "you're so stupid, just kidding"):
             with self.subTest(text=text):
                 decision = fuse(heard(text))
                 self.assertEqual(decision.level, "LOW")
@@ -163,23 +163,28 @@ class BanterTextTests(unittest.TestCase):
 
     def test_never_changes_if_an_alert_is_sent(self):
         for text in ("bobo", "yawa", "bogo ka", "you're so stupid", "patyon tika", "bayot ka"):
-            for cue in (" joke lang", " haha", " lol", ", charot"):
+            for cue in (" joke lang", ", charot", " jk"):
                 with self.subTest(text=text, cue=cue):
                     with mock.patch("detection.context_adjust.playful_text_signs", return_value=False):
                         before = fuse(heard(text + cue)).deliver
                     self.assertEqual(fuse(heard(text + cue)).deliver, before)
-        self.assertEqual(fuse(heard("bobo lol")).level, "LOW")
+        # Bare laughter text is not a cue: mocking with laughter stays MEDIUM.
+        for text in ("bobo ka haha", "bogo ka hehe", "bogo ka lol"):
+            decision = fuse(heard(text))
+            self.assertEqual(decision.level, "MEDIUM", text)
+            self.assertNotIn(PLAYFUL_REASON, decision.reasons)
 
     def test_cue_words(self):
-        for text in ("joke lang", "biro lang", "char", "charot", "chos", "lol", "haha",
-                     "hehehe", "hihi", "dula2 lang", "dula-dula lang", "kidding", "jk"):
+        for text in ("joke lang", "biro lang", "char", "charot", "chos", "dula2 lang",
+                     "dula-dula lang", "kidding", "jk"):
             self.assertTrue(has_banter_text(text), text)
-        for text in ("Bogo ka", "dula ta", "joke ni siya", "ha", "charger", "lola", "hihintayin"):
+        for text in ("Bogo ka", "dula ta", "joke ni siya", "haha", "hehe", "hihi", "lol",
+                     "charger", "lola", "hihintayin"):
             self.assertFalse(has_banter_text(text), text)
 
     def test_threats_never_lowered(self):
         for text in ("Patyon tika joke lang", "papatayin kita, biro lang",
-                     "i will kill you lol", "i will kill you, jk"):
+                     "i will kill you, jk"):
             with self.subTest(text=text):
                 self.assertEqual(fuse(heard(text)).level, "HIGH")
 

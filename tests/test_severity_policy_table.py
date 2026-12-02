@@ -73,11 +73,10 @@ class SeverityPolicyTableTests(unittest.TestCase):
         finalized, _immediate = run("kill you haha")
         self.assertEqual(finalized[0].severity, HIGH)
 
-    def test_laughing_insult_text_is_possibly_a_game(self):
-        # A5 text banter cue: "haha" written in the transcript lowers one level.
+    def test_laughing_insult_is_mocking_medium(self):
         finalized, _immediate = run("bobo ka haha")
-        self.assertEqual(finalized[0].severity, LOW)
-        self.assertIn("possibly a game — check", finalized[0].severity_reasons)
+        self.assertEqual(finalized[0].severity, MEDIUM)
+        self.assertIn("mocking_with_laughter", finalized[0].severity_reasons)
 
     def test_loud_but_not_angry_never_raises_severity(self):
         for transcript, level in (("BOBO KA!", MEDIUM), ("bobo", LOW)):

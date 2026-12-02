@@ -12,8 +12,8 @@ moves the level of an alert a word already opened:
        ("mocking with laughter") and gets the note "laughter heard — check
        if game or mocking".
     A5 text banter cues in the same utterance ("joke lang", "biro lang",
-       char/charot/chos, lol, haha/hehe/hihi written out, "dula2 lang",
-       kidding, jk): -1 "possibly a game — check", also with Haiku off.
+       char/charot/chos, "dula2 lang", kidding, jk; bare laughter text such
+       as haha/lol is not a cue): -1 "possibly a game — check", also with Haiku off.
        Not when Haiku labels it harmful (insult/threat/exclusion/shaming
        >= 0.6), nor for angry tone + aimed, nor after Haiku's banter rule
        already lowered it.
@@ -74,8 +74,7 @@ _BARE_AYAW = re.compile(
 # A5 text banter cues: the speaker says it is a joke (Bisaya/Tagalog/English).
 BANTER_TEXT_PATTERN = re.compile(
     r"\b(?:(?:joke|biro|dula[\s-]?(?:2|dula)?|laro)\s+(?:lang|ra|ra\s+ni|lang\s+(?:to|ni|na|uy|oy))"
-    r"|joke\s+joke|char(?:ot|ing)?|chos|choz|lol|jk|j/k|(?:just\s+)?kidding|nagbibiro"
-    r"|(?:ha){2,}h?|(?:he){2,}h?|(?:hi){2,}h?)\b",
+    r"|joke\s+joke|char(?:ot|ing)?|chos|choz|jk|j/k|(?:just\s+)?kidding|nagbibiro)\b",
     re.IGNORECASE,
 )
 HARMFUL_LABELS = frozenset({"insult", "threat", "exclusion", "shaming"})
