@@ -1,0 +1,143 @@
+"""A5: playful vs real (laughter/banter lower, distress raises, distress wins)."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+import os
+import unittest
+
+from detection.context_adjust import (
+    CRYING_NOTE, PLAYFUL_REASON, REACTION_NOTE, REPEAT_NOTE, is_reaction,
+)
+from detection.evidence import LLMJudgement
+from detection.fusion import fuse_event_evidence
+from detection.text_detector import TextDetector
+from tests.test_loudness_severity import LOUD, NORMAL, SOFT
+from tests.tone_helpers import with_tone
+
+T0 = datetime(2026, 12, 2, tzinfo=timezone.utc)
+LAUGH = dict(NORMAL, yamnet={"shout_score": 0.0, "laughter_score": 0.9,
+                             "laughter_label": "Laughter"})
+LAUGH_LOUD = dict(LOUD, yamnet=LAUGH["yamnet"])
+
+AIMED = ("bogo ka", "ang baho mo", "you're so stupid")
+THREATS = ("patyon tika", "papatayin kita", "i will kill you")
+REACTIONS = ("tama na", "hunong na", "undang", "ayaw!", "tigil na", "stop it",
+             "huwag po", "please stop")
+
+
+def heard(text, at=0.0, tone=NORMAL, llm=None):
+    detector = TextDetector()
+    evidence = detector.analyze_transcript(
+        text, observed_at=T0 + timedelta(seconds=at), observed_monotonic=at,
+    )
+    evidence = with_tone(evidence, tone)
+    return replace(evidence, llm=llm) if llm is not None else evidence
+
+
+def fuse(*items):
+    return fuse_event_evidence(tuple(items), (), duration_seconds=2.0)
+
+
+def judged(label, confidence=0.9):
+    return LLMJudgement(status="classified", label=label, confidence=confidence,
+                        model_id="test")
+
+
+class ReactionWordsTests(unittest.TestCase):
+    def test_victim_reactions(self):
+        for text in REACTIONS:
+            self.assertTrue(is_reaction(text), text)
+        for text in ("ayaw ug duol nako", "bogo ka", "stopwatch", "undangan"):
+            self.assertFalse(is_reaction(text), text)
+
+
+class PlayfulTests(unittest.TestCase):
+    def test_laughter_lowers_one_level_and_is_still_sent(self):
+        for text in AIMED:
+            with self.subTest(text=text):
+                decision = fuse(heard(text, tone=LAUGH))
+                self.assertEqual(decision.level, "LOW")
+                self.assertTrue(decision.deliver)
+                self.assertIn(PLAYFUL_REASON, decision.reasons)
+
+    def test_laughter_with_harmful_ai_label_is_not_playful(self):
+        decision = fuse(heard("bogo ka", tone=LAUGH, llm=judged("insult")))
+        self.assertEqual(decision.level, "MEDIUM")
+        self.assertNotIn(PLAYFUL_REASON, decision.reasons)
+
+    def test_banter_label_never_drops_below_low(self):
+        decision = fuse(heard("bogo ka", llm=judged("banter")))
+        self.assertEqual(decision.level, "LOW")
+        self.assertTrue(decision.deliver)
+
+    def test_threats_unaffected(self):
+        for text in THREATS:
+            with self.subTest(text=text):
+                self.assertEqual(fuse(heard(text, tone=LAUGH)).level, "HIGH")
+                self.assertEqual(
+                    fuse(heard(text, tone=LAUGH, llm=judged("banter"))).level, "HIGH",
+                )
+
+
+class DistressTests(unittest.TestCase):
+    def test_victim_reaction_raises_one_level(self):
+        for reaction in REACTIONS:
+            with self.subTest(reaction=reaction):
+                decision = fuse(heard("bogo ka"), heard(reaction, at=1.0))
+                self.assertEqual(decision.level, "HIGH")
+                self.assertTrue(
+                    {REACTION_NOTE, "possible victim distress"} & set(decision.reasons)
+                )
+
+    def test_crying_tag_raises(self):
+        crying = replace(heard("bogo ka"), audio_tags=())
+        other = with_tone(heard("uhh", at=1.0), NORMAL, tags=("crying",))
+        decision = fuse(crying, other)
+        self.assertEqual(decision.level, "HIGH")
+
+    def test_aimed_repeat_in_incident_is_one_level_only(self):
+        decision = fuse(heard("bogo ka"), heard("baho ka", at=1.0))
+        self.assertEqual(decision.level, "HIGH")
+        louder = fuse(heard("yawa ka", tone=LOUD), heard("buang ka", at=1.0))
+        self.assertEqual(louder.level, "HIGH")
+
+    def test_unaimed_repeat_in_incident_stays_low(self):
+        decision = fuse(heard("bobo"), heard("bobo talaga", at=1.0))
+        self.assertEqual(decision.level, "LOW")
+        self.assertNotIn(REPEAT_NOTE, decision.reasons)
+
+    def test_distress_wins_over_laughter(self):
+        decision = fuse(heard("bogo ka", tone=LAUGH), heard("tama na", at=1.0))
+        self.assertEqual(decision.level, "HIGH")
+        self.assertNotIn(PLAYFUL_REASON, decision.reasons)
+
+    def test_threats_stay_high_with_distress(self):
+        for text in THREATS:
+            decision = fuse(heard(text), heard("hunong na", at=1.0))
+            self.assertEqual(decision.level, "HIGH")
+
+
+class CombinedCapTests(unittest.TestCase):
+    def test_loud_plus_distress_is_one_level(self):
+        decision = fuse(heard("yawa", tone=LOUD), heard("undang", at=1.0))
+        self.assertEqual(decision.level, "MEDIUM")
+
+    def test_loud_plus_playful_cancel(self):
+        decision = fuse(heard("bogo ka", tone=LAUGH_LOUD))
+        self.assertEqual(decision.level, "MEDIUM")
+
+    def test_soft_plus_playful_is_one_level(self):
+        soft_laugh = dict(SOFT, yamnet=LAUGH["yamnet"])
+        decision = fuse(heard("you're so stupid", tone=soft_laugh))
+        self.assertEqual(decision.level, "LOW")
+        self.assertTrue(decision.deliver)
+
+    def test_switch_off(self):
+        with mock.patch.dict(os.environ, {"ECHOSENSE_PLAYFUL_DISTRESS": "false"}):
+            self.assertEqual(fuse(heard("bogo ka", tone=LAUGH)).level, "MEDIUM")
+            self.assertEqual(fuse(heard("yawa"), heard("buang", at=1.0)).level, "LOW")
+
+
+if __name__ == "__main__":
+    unittest.main()

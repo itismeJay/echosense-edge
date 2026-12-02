@@ -1,30 +1,67 @@
-"""Severity by how a monitored word was said (A6 loudness).
+"""Severity by how a monitored word was said: loudness (A6), playful vs real (A5).
 
 Runs after the word-based rules (detection/severity.py + the semantic rules
 in detection/fusion.py). Words still decide IF an alert happens; this only
 moves the level of an alert a word already opened:
 
-    loud (clearly above the room noise floor)   insult +1 "said loudly"
-    soft (well below normal speech)             insult -1 "said softly", min LOW
-    normal / unknown                            no change
+    A6 loud (clearly above the room noise floor)  insult +1 "said loudly"
+    A6 soft (well below normal speech)            insult -1 "said softly"
+    A5 playful: Claude banter label, or laughter  -1 "possibly a game — check"
+       (YAMNet, time-linked) that Claude does not call harmful, and no
+       victim reaction
+    A5 distress: the victim says stop/ayaw/tama na/hunong/undang/tigil na/
+       stop it (a different utterance), crying, or another aimed insult in
+       the same incident                          +1 with the reason
+    Distress wins over playful (and over soft). A5 + A6 together move the
+    level at most one step from the word-based level; the existing distress
+    bump in fusion.apply_semantic_rules (and an aimed repeat already raised
+    in calculate_severity) counts as that step. Never below LOW.
 
-Never touched: threats, self-harm and extortion (always HIGH), slurs (their
-own rules), uncertain/review matches, phrases held as not aimed. An insult
-already raised by angry tone (angry AND loud) is not raised again.
+Never touched: threats, self-harm and extortion (always HIGH), uncertain/
+review matches, phrases held as not aimed. Slurs keep their own rules: never
+lowered and not raised by loudness (distress may still raise them). An
+insult already raised by angry tone (angry AND loud) is not raised again.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+import re
 
 from detection import tone_vote
-from detection.severity import HIGH, LOW, MEDIUM
+from detection.evidence import LLM_HARMFUL_LABELS
+from detection.llm_semantic import (
+    BANTER_LABELS,
+    BANTER_MIN_CONFIDENCE,
+    has_victim_reaction,
+)
+from detection.severity import HIGH, LOW, MEDIUM, is_targeted
 
 LOUD_REASON = "said loudly"
 SOFT_REASON = "said softly"
+PLAYFUL_REASON = "possibly a game — check"
+REACTION_NOTE = "victim said stop"
+CRYING_NOTE = "crying heard"
+REPEAT_NOTE = "repeated insults in this incident"
+# Reasons set by fusion.apply_semantic_rules / calculate_severity that already
+# used a distress or repetition step.
+PRIOR_DISTRESS_REASONS = frozenset({
+    "possible victim distress", "promoted_by:targeted_repetition",
+})
+PRIOR_BANTER_REASON = "possible joking/banter — check context"
+# Claude's harmful label at this confidence means laughter is mocking.
+HARMFUL_MIN_CONFIDENCE = 0.6
 
-_UP = {LOW: MEDIUM, MEDIUM: HIGH, HIGH: HIGH}
-_DOWN = {HIGH: MEDIUM, MEDIUM: LOW, LOW: LOW}
+_STEPS = (LOW, MEDIUM, HIGH)
+
+# Extra reaction words beyond llm_semantic.VICTIM_REACTION_PATTERN. A bare
+# "ayaw" counts only as the whole utterance ("ayaw!", "ayaw na uy"): inside
+# a sentence it is everyday "don't" ("ayaw ug duol nako" is exclusion).
+_EXTRA_REACTION = re.compile(r"\b(?:hunong|undang|tigil na|stop it)\b", re.IGNORECASE)
+_BARE_AYAW = re.compile(
+    r"^\W*(?:ayaw(?:\W+(?:na|uy|oy|ba|gud|sa))*\W*)+$", re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +72,26 @@ class ContextAdjustment:
     summary: str = ""
 
 
+def _flag(name, default=True):
+    value = str(os.environ.get(name) or "").strip().lower()
+    return bool(default) if not value else value in {"1", "true", "yes", "on"}
+
+
+def playful_distress_enabled():
+    return _flag("ECHOSENSE_PLAYFUL_DISTRESS", True)
+
+
+def is_reaction(text, audio_tags=()) -> bool:
+    """A listener's reaction: begging to stop, crying."""
+
+    text = str(text or "")
+    return bool(
+        has_victim_reaction(text, audio_tags)
+        or _EXTRA_REACTION.search(text)
+        or _BARE_AYAW.match(text)
+    )
+
+
 def has_slur(categories) -> bool:
     return any("slur" in name and terms for name, terms in (categories or {}).items())
 
@@ -43,32 +100,120 @@ def _note(summary, text):
     return f"{summary}; {text}" if summary else text[:1].upper() + text[1:]
 
 
+def _move(level, step):
+    index = _STEPS.index(level) + step
+    return _STEPS[max(0, min(len(_STEPS) - 1, index))]
+
+
+def distress_signs(text_item, others, *, crying=False):
+    """Reasons for A5 distress from this incident (empty: none)."""
+
+    notes = []
+    other_items = [other for other in others or () if other is not text_item]
+    if any(
+        getattr(other, "victim_reaction", False)
+        or is_reaction(other.decision_text, getattr(other, "audio_tags", ()))
+        for other in other_items
+    ):
+        notes.append(REACTION_NOTE)
+    if crying:
+        notes.append(CRYING_NOTE)
+    # Only aimed repeats count; unaimed ones ("bobo ... bobo talaga") stay
+    # as the word rules set them.
+    if is_targeted(text_item.decision_terms, text_item.decision_text) and any(
+        other.qualifies_to_open and other.decision_terms
+        and not getattr(other, "victim_reaction", False)
+        and not is_reaction(other.decision_text)
+        and is_targeted(other.decision_terms, other.decision_text)
+        for other in other_items
+    ):
+        notes.append(REPEAT_NOTE)
+    return notes
+
+
+def playful_signs(text_item, vote, *, linked_laughter=False):
+    judgement = getattr(text_item, "llm", None)
+    ok = judgement is not None and judgement.ok
+    if ok and judgement.label in BANTER_LABELS and judgement.confidence >= BANTER_MIN_CONFIDENCE:
+        return True
+    laughter = linked_laughter or "yamnet" in getattr(vote, "laughter_sources", ())
+    harmful = ok and judgement.label in LLM_HARMFUL_LABELS and (
+        judgement.confidence >= HARMFUL_MIN_CONFIDENCE
+    )
+    return bool(laughter and not harmful)
+
+
 def adjust_level(
     level, *, signals, vote, categories, summary, threat=False, review=False,
-    held=False, thresholds=None,
+    held=False, prior_reasons=(), text_item=None, others=(), crying=False,
+    linked_laughter=False, thresholds=None,
 ):
-    """Apply the A6 loudness step to one word-opened utterance."""
+    """Apply A6 loudness and A5 playful/distress to one word-opened utterance."""
 
     thresholds = thresholds or tone_vote.LoudnessThresholds.from_environment()
     supporting = []
-    if not thresholds.enabled:
-        return ContextAdjustment(level, (), (), summary)
-    loudness, snr = tone_vote.loudness(signals, thresholds)
+    loudness, snr = (
+        tone_vote.loudness(signals, thresholds)
+        if thresholds.enabled else (tone_vote.UNKNOWN, None)
+    )
     if snr is not None:
         supporting.append(f"loudness:{loudness}:{snr:.1f}db_above_floor")
-    if threat or review or held or has_slur(categories):
+    if threat or review or held:
         return ContextAdjustment(level, (), tuple(supporting), summary)
-    reasons = []
-    if loudness == tone_vote.LOUD:
+    slur = has_slur(categories)
+    prior = set(prior_reasons)
+
+    # A6 step.
+    loud_step, loud_note = 0, None
+    if loudness == tone_vote.LOUD and not slur:
         if getattr(vote, "angry_tone", False):
-            # Angry tone already needs a loud cue and already raised it.
             supporting.append("loudness_already_counted_by_angry_tone")
-        elif level != HIGH:
-            level = _UP[level]
-            reasons.append(LOUD_REASON)
-            summary = _note(summary, LOUD_REASON)
-    elif loudness == tone_vote.SOFT and level != LOW:
-        level = _DOWN[level]
-        reasons.append(SOFT_REASON)
-        summary = _note(summary, SOFT_REASON)
-    return ContextAdjustment(level, tuple(reasons), tuple(supporting), summary)
+        else:
+            loud_step, loud_note = 1, LOUD_REASON
+    elif loudness == tone_vote.SOFT and not slur:
+        loud_step, loud_note = -1, SOFT_REASON
+
+    # A5 step.
+    distress_notes, playful = [], False
+    prior_distress = bool(prior & PRIOR_DISTRESS_REASONS)
+    if playful_distress_enabled() and text_item is not None:
+        distress_notes = distress_signs(text_item, others, crying=crying)
+        if not distress_notes and not prior_distress:
+            playful = playful_signs(text_item, vote, linked_laughter=linked_laughter)
+        if playful:
+            supporting.append("a5_playful_signs")
+        if distress_notes:
+            supporting.extend(f"a5_distress:{note}" for note in distress_notes)
+
+    notes = []
+    if distress_notes or prior_distress:
+        # Distress wins: +1 in total (playful and soft ignored); a step the
+        # existing rules already took counts as that one step.
+        step = 0 if prior_distress else 1
+        if step:
+            notes.extend(distress_notes)
+        if loud_note and loud_step > 0:
+            supporting.append("loudness_capped:one_level_total")
+    else:
+        playful_step = -1 if playful and PRIOR_BANTER_REASON not in prior else 0
+        step = max(-1, min(1, playful_step + loud_step))
+        if step > 0:
+            notes.append(loud_note)
+        elif step < 0:
+            if playful_step:
+                notes.append(PLAYFUL_REASON)
+            if loud_step < 0:
+                notes.append(loud_note)
+        elif playful_step and loud_step:
+            supporting.append("loud_and_playful:no_change")
+    if step < 0 and slur:
+        step = 0
+        notes = []
+    new_level = _move(level, step)
+    if new_level == level:
+        # Already at the top/bottom: keep a playful note (still worth a check),
+        # drop the others.
+        notes = [note for note in notes if note == PLAYFUL_REASON]
+    for note in notes:
+        summary = _note(summary, note)
+    return ContextAdjustment(new_level, tuple(notes), tuple(supporting), summary)

@@ -423,6 +423,11 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
         ),
         review=fuzzy_only(text_item) or bool(text_item.review_reasons),
         held=hold is not None,
+        prior_reasons=tuple(decision.reasons) + tuple(semantic_reasons),
+        text_item=text_item,
+        others=others,
+        crying=crying_after(text_item, acoustic_evidence),
+        linked_laughter=any(item.laughter_detected for item in linked),
     )
     level, summary = adjusted.level, adjusted.summary
     semantic_reasons.extend(adjusted.reasons)
