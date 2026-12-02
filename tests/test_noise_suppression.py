@@ -90,5 +90,21 @@ class ExecutorTests(unittest.TestCase):
         self.assertIs(executor.last_audio, x)
 
 
+class LiveDenoiseSwitchTests(unittest.TestCase):
+    def test_default_on_and_off(self):
+        from model.whisper_stt import live_denoise_enabled
+        self.assertTrue(quiet(live_denoise_enabled, {}))
+        self.assertTrue(quiet(live_denoise_enabled, {"ECHOSENSE_LIVE_DENOISE": "on"}))
+        self.assertFalse(quiet(live_denoise_enabled, {"ECHOSENSE_LIVE_DENOISE": "off"}))
+        self.assertFalse(quiet(live_denoise_enabled, {"ECHOSENSE_LIVE_DENOISE": "OFF"}))
+
+    def test_off_passes_frames_through(self):
+        from model.whisper_stt import NoiseReducer
+        x = noisy_tone(0.1)
+        blocks = NoiseReducer(enabled=False).process(x)
+        self.assertEqual(len(blocks), 1)
+        np.testing.assert_array_equal(blocks[0], x)
+
+
 if __name__ == "__main__":
     unittest.main()

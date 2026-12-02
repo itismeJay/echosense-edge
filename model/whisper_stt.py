@@ -183,6 +183,17 @@ def build_initial_prompt(terms=None):
     return ", ".join(prompt_terms) or None
 
 
+def live_denoise_enabled(environ=None):
+    """ECHOSENSE_LIVE_DENOISE=on|off (default on): the streaming NoiseReducer
+    on every frame fed to RealtimeSTT (VAD, the utterance clip, tone)."""
+
+    environ = os.environ if environ is None else environ
+    value = str(environ.get("ECHOSENSE_LIVE_DENOISE") or "on").strip().lower()
+    enabled = value not in {"off", "0", "false", "no"}
+    print(f"[STT_NOISE] live_denoise={'on' if enabled else 'off'}")
+    return enabled
+
+
 class NoiseReducer:
     """Spectral-gating noise reduction applied before audio reaches Whisper.
 
@@ -1115,7 +1126,7 @@ class RealtimeSTTFeedWorker:
                         )
                     continue
                 if self.noise_reducer is None:
-                    self.noise_reducer = NoiseReducer()
+                    self.noise_reducer = NoiseReducer(enabled=live_denoise_enabled())
                 for block in self.noise_reducer.process(frame.samples):
                     pcm_bytes = float32_samples_to_int16(block).tobytes()
                     recorder.feed_audio(pcm_bytes, original_sample_rate=16000)
