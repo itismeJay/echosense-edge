@@ -80,7 +80,7 @@ Non-obvious behaviors that span multiple files:
 ## Configuration caveats (`config.py`)
 
 - `ECHOSENSE_BACKEND_BASE_URL` is required and has no implicit production fallback.
-- Microphone selection is a case-insensitive exact-then-substring match on `ECHOSENSE_PREFERRED_MICROPHONE` (default `EMEET M0 Plus`). Strict mode (default) refuses to start if it is missing.
+- Microphone selection is a case-insensitive exact, then substring, then all-words match on `ECHOSENSE_PREFERRED_MICROPHONE` (default `EMEET M0 Plus`). Strict mode (default) refuses to start if it is missing. An EMEET name always takes the USB twin (ALSA `(hw:` card, "USB" in the name, or 2 input channels) and never the same-named 1-channel Bluetooth HFP device; if only the Bluetooth one exists the runtime fails with "connect it with the USB cable". `[AUDIO_SOURCE] started` logs the device, channels and rates.
 - `LOCATION` is a deprecated compatibility constant and is not sent in schema-v2.
 - Detection thresholds live in `detection/thresholds.py` and `DetectionRuntimeConfig`. The old duplicates in `config.py` were removed.
 

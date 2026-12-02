@@ -312,11 +312,39 @@ class FakeAudioSource(SharedAudioSource):
             print("[AUDIO_SOURCE] stopped type=fake")
 
 
+_BLUETOOTH_HINTS = ("bluetooth", "hands-free", "handsfree", "hfp", "headset")
+
+
+def _usb_rank(device):
+    """Higher = more certainly the USB interface (ALSA hw card, USB in the
+    name, or 2+ input channels); 0 = looks like Bluetooth HFP (1 channel)."""
+
+    name = device["name"].casefold()
+    if any(hint in name for hint in _BLUETOOTH_HINTS):
+        return 0
+    rank = 0
+    if "(hw:" in name:
+        rank += 4  # Pi: PortAudio's ALSA name for the USB card
+    if "usb" in name:
+        rank += 2
+    if device["max_input_channels"] >= 2:
+        rank += 1
+    return rank
+
+
+def requires_usb(preferred_name: str) -> bool:
+    """The EMEET is used over USB only; its Bluetooth HFP twin (same name,
+    1 input channel, phone-call quality) must never be picked."""
+
+    return "emeet" in str(preferred_name or "").casefold()
+
+
 def select_input_device(
     inventory: Iterable[dict],
     *,
     preferred_name: str = "",
     strict: bool = True,
+    require_usb=None,
 ):
     """Select deterministically from a testable PyAudio-style inventory."""
 
@@ -328,6 +356,9 @@ def select_input_device(
                 "max_input_channels": int(
                     item.get("max_input_channels", item.get("maxInputChannels", 0))
                 ),
+                "default_sample_rate": float(
+                    item.get("default_sample_rate", item.get("defaultSampleRate", 0)) or 0
+                ),
             }
             for item in inventory
         ),
@@ -335,10 +366,36 @@ def select_input_device(
     )
     inputs = [item for item in devices if item["max_input_channels"] > 0]
     preference = str(preferred_name or "").strip().casefold()
+    if require_usb is None:
+        require_usb = requires_usb(preference)
     if preference:
         exact = [item for item in inputs if item["name"].casefold() == preference]
         partial = [item for item in inputs if preference in item["name"].casefold()]
+        if not partial:
+            # "EMEET M0 Plus" must find "EMEET OfficeCore M0 Plus".
+            words = preference.split()
+            partial = [
+                item for item in inputs
+                if all(word in item["name"].casefold().split() for word in words)
+            ]
         matches = exact or partial
+        if matches and require_usb:
+            usb = [item for item in partial if _usb_rank(item) > 0]
+            if not usb:
+                raise RuntimeError(
+                    f"microphone '{preferred_name}' is only connected over Bluetooth "
+                    f"({matches[0]['max_input_channels']} input channel); connect it "
+                    "with the USB cable (Bluetooth HFP is never used)"
+                )
+            exact_names = {item["name"].casefold() for item in exact}
+            return max(
+                usb,
+                key=lambda item: (
+                    _usb_rank(item),
+                    item["name"].casefold() in exact_names,
+                    -item["index"],
+                ),
+            )
         if matches:
             return matches[0]
         if strict:
@@ -391,6 +448,7 @@ class PyAudioSharedSource(SharedAudioSource):
                 "index": index,
                 "name": info.get("name", ""),
                 "max_input_channels": info.get("maxInputChannels", 0),
+                "default_sample_rate": info.get("defaultSampleRate", 0),
             }
             for index in range(self._pa.get_device_count())
             for info in (self._pa.get_device_info_by_index(index),)
@@ -431,7 +489,12 @@ class PyAudioSharedSource(SharedAudioSource):
         self._thread.start()
         print(
             f"[AUDIO_SOURCE] started device_index={selected['index']} "
-            f"device_name={selected['name']} format=mono-float32-16000"
+            f"device_name={selected['name']} "
+            f"input_channels={selected['max_input_channels']} "
+            f"capture_channels={channels} "
+            f"device_default_rate={int(selected.get('default_sample_rate') or 0)} "
+            f"sample_rate={CANONICAL_SAMPLE_RATE} "
+            f"usb={str(_usb_rank(selected) > 0).lower()} format=mono-float32-16000"
         )
 
     def _read_loop(self):
