@@ -277,6 +277,13 @@ class Bench:
         except Exception as exc:
             print(f"[BENCH] haiku_warmup_failed={type(exc).__name__}")
         self.quiet = lambda: contextlib.redirect_stdout(io.StringIO())
+        # ECHOSENSE_NOISE_SUPPRESSION (STT copy only), one instance for timing.
+        from audio.noise_suppression import NoiseSuppressor
+        self.suppressor = NoiseSuppressor.from_environment()
+        # ECHOSENSE_BENCH_FEED_REDUCER=1 simulates the RealtimeSTT feed's
+        # streaming NoiseReducer: the utterance (STT, tone, media gate) is the
+        # reduced stream; YAMNet frames stay raw.
+        self.feed_reducer = os.environ.get("ECHOSENSE_BENCH_FEED_REDUCER") == "1"
 
     def tone_analyzer(self):
         from model.emotion_recognizer import ToneAnalyzer
@@ -324,7 +331,15 @@ class Bench:
                 pre.append(frame)
                 worker._accept(frame)
                 coord.observe_audio(frame)
-            executor = self.Hybrid(self.whisper, self.settings, client=self.stt, tone_analyzer=tone)
+            if self.feed_reducer:
+                from model.whisper_stt import NoiseReducer
+                red = NoiseReducer()
+                padded = np.concatenate((stream, np.zeros(red.block_samples, np.float32)))
+                out = np.concatenate([b for i in range(0, len(padded), n)
+                                      for b in red.process(padded[i:i + n])])
+                audio = out[len(stream) - len(audio):len(stream)]
+            executor = self.Hybrid(self.whisper, self.settings, client=self.stt, tone_analyzer=tone,
+                                   noise_suppressor=self.suppressor)
             result = executor.transcribe(audio)
             meta = result.metadata
             event = AudioEvent.from_float32_samples(audio, sample_rate=SR)
@@ -399,7 +414,7 @@ def cmd_run(args):
             save_cache("llm")
 
     # Clean baseline: one tone session per condition, clips in fixed order.
-    groups = [("clean", None)] + [(k, s) for k in TYPES for s in SNRS]
+    groups = [("clean", None)] + ([] if args.clean_only else [(k, s) for k in TYPES for s in SNRS])
     for kind, snr in groups:
         tone = bench.tone_analyzer()
         for clip in chosen:
@@ -418,7 +433,7 @@ def cmd_run(args):
                   "noise_file": nfile, **r})
     # Noise alone, cut into 15 s utterances (the recording cap).
     tone = bench.tone_analyzer()
-    for f in sorted(NOISE_DIR.glob("*.wav")):
+    for f in ([] if args.clean_only else sorted(NOISE_DIR.glob("*.wav"))):
         kind = next(k for k, p in TYPES.items() if f.name.startswith(p))
         x = read_wav(f)
         step = int(NOISE_CHUNK_S * SR)
@@ -435,6 +450,9 @@ def cmd_run(args):
         w = csv.DictWriter(h, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+    sup = bench.suppressor
+    print(f"[BENCH] noise_suppression={sup.method} clips={sup.calls} audio_s={sup.audio_s:.0f} "
+          f"cost_ms_per_audio_s={sup.cost_per_audio_second_ms():.1f}")
     print(f"[BENCH] wrote {out} rows={len(rows)} new_scribe_minutes={bench.stt.seconds/60:.1f} "
           f"school_config={bench.school}")
     bench.gate.shutdown()
@@ -449,6 +467,7 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("--subset", type=int, default=0, help="random speech clips (0 = all)")
         p.add_argument("--out")
+        p.add_argument("--clean-only", action="store_true", help="only the clean clips (no mixes)")
         p.add_argument("--cache-only", action="store_true",
                        help="never call Scribe; fail on an uncached clip")
     rp = sub.add_parser("report")

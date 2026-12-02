@@ -377,8 +377,14 @@ class HybridTranscriptionExecutor:
 
     def __init__(self, whisper_executor, settings, *, client=None, health=None,
                  clock=time.monotonic, sample_rate=16000, tone_analyzer=None,
-                 event_id_provider=None):
+                 event_id_provider=None, noise_suppressor=None):
         self.whisper = whisper_executor
+        # ECHOSENSE_NOISE_SUPPRESSION: cleans only the copy sent to ElevenLabs/
+        # Whisper; the tone analyzer and the retry queue keep the raw clip.
+        if noise_suppressor is None:
+            from audio.noise_suppression import NoiseSuppressor
+            noise_suppressor = NoiseSuppressor.from_environment()
+        self.noise_suppressor = noise_suppressor
         # model/emotion_recognizer.ToneAnalyzer: emotion2vec + YAMNet shout/
         # laughter + speech RMS, run in parallel with the STT request.
         self.tone_analyzer = tone_analyzer
@@ -486,10 +492,11 @@ class HybridTranscriptionExecutor:
         words = []
         try:
             detailed = getattr(self.client, "transcribe_detailed", None)
+            clean = self.noise_suppressor(audio, self.sample_rate)
             if callable(detailed):
-                raw_text, detected, words = detailed(audio, self.sample_rate)
+                raw_text, detected, words = detailed(clean, self.sample_rate)
             else:
-                raw_text, detected = self.client.transcribe(audio, self.sample_rate)
+                raw_text, detected = self.client.transcribe(clean, self.sample_rate)
         except ProviderError:
             raise
         except Exception as exc:  # a client bug must not lose the clip
@@ -524,8 +531,9 @@ class HybridTranscriptionExecutor:
         return _result("", self.settings.language, 0.0, {"stt": stt})
 
     def _whisper(self, audio, language, use_prompt, started, reason):
+        clean = self.noise_suppressor(audio, self.sample_rate)
         with self._whisper_lock:
-            result = self.whisper.transcribe(audio, language=language, use_prompt=use_prompt)
+            result = self.whisper.transcribe(clean, language=language, use_prompt=use_prompt)
         latency_ms = int((self._clock() - started) * 1000)
         metadata = getattr(result, "metadata", None)
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
