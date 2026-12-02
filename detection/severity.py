@@ -77,6 +77,8 @@ THREAT_LIKE_PHRASES = frozenset({
     "lagot ka", "lagot ka sa akin", "lagot ka sa'kin", "lagot ka sa kin",
     "bubugbugin kita", "bubugbugin ka", "bugbugin kita",
     "susuntukin kita", "susuntukin ka", "sasapakin kita",
+    "suntukin kita", "suntukin ka", "sapakin kita", "sapakin ka",
+    "watch out after school", "watch out after class",
     "bugbugon tika", "bugbugon taka", "bugbugon ka nako", "bugbogon tika",
     "ayaw mong masaktan", "gusto mong masaktan", "gusto mo bang masaktan",
     "gusto mong masuntok", "gusto mo bang masuntok",
@@ -114,6 +116,10 @@ SEVERE_DIRECT_HARASSMENT_TERMS = frozenset({
 # Slurs (bayot, lakin-on, babayeon, negro) and money/baon extortion from the
 # lexicon: HIGH whenever said, unless negated or instructional.
 LEXICON_SEVERE_TERMS = LEXICON.texts(_LEX_SEVERE)
+# Money/baon extortion only (subset of the above): always HIGH in fusion.
+EXTORTION_TERMS = frozenset(
+    phrase.text for phrase in LEXICON.phrases if phrase.root == "extortion"
+)
 # Pushy "friend" requests (copy my homework, buy me snacks, do my cleaning):
 # MEDIUM even with no "you" word ("palita ko og snacks").
 LEXICON_REQUEST_TERMS = LEXICON.texts(_LEX_REQUEST)
@@ -895,6 +901,9 @@ def _existing_severity(
         ),
         "pressure_request": tuple(
             term for term in terms if term in LEXICON_REQUEST_TERMS
+        ),
+        "extortion": tuple(
+            term for term in terms if term in EXTORTION_TERMS
         ),
     }
     categories = {

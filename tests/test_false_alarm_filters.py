@@ -514,7 +514,10 @@ class NeedsReviewPayloadTests(unittest.TestCase):
     def test_review_flag_in_evidence_and_top_level_only_when_enabled(self):
         import os
         from unittest import mock
-        body = self.build(["needs_review:true"])
+        # Independent of edge.env / the shell: unset, then set, in the test.
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ECHOSENSE_ALERT_NEEDS_REVIEW_FIELD", None)
+            body = self.build(["needs_review:true"])
         self.assertIn("needs_review:true", body["severity_evidence"]["supporting_evidence"])
         self.assertNotIn("needs_review", body)
         with mock.patch.dict(os.environ, {"ECHOSENSE_ALERT_NEEDS_REVIEW_FIELD": "true"}):

@@ -48,10 +48,21 @@ MAX_REASON_CHARS = 160
 # No monitored word: targeted harm opens an alert by Claude's confidence alone.
 MEANING_MIN_CONFIDENCE = 0.75         # below: no alert
 MEANING_MEDIUM_CONFIDENCE = 0.90      # 0.75-0.90: LOW "possible concern"; above: MEDIUM
-MEANING_THREAT_HIGH_CONFIDENCE = 0.95  # threat label: HIGH only at/above this
+# Threat label (threats, self-harm, extortion): HIGH at/above this, never LOW.
+MEANING_THREAT_HIGH_CONFIDENCE = 0.75
 BANTER_MIN_CONFIDENCE = 0.80    # monitored word + banter/friendly slang -> LOW
 THREAT_REVIEW_MIN_CONFIDENCE = 0.90  # lexicon threat: quoting/negation -> MEDIUM
 BANTER_LABELS = frozenset({"banter", "friendly_slang"})
+
+
+def is_threat_judgement(judgement) -> bool:
+    """Claude reads a threat (incl. self-harm/extortion) it is sure enough of."""
+
+    return bool(
+        judgement is not None and judgement.ok
+        and judgement.label == "threat"
+        and judgement.confidence >= MEANING_THREAT_HIGH_CONFIDENCE
+    )
 
 
 def meaning_only_severity(label, confidence):
@@ -59,10 +70,10 @@ def meaning_only_severity(label, confidence):
 
     if confidence < MEANING_MIN_CONFIDENCE:
         return None
-    if confidence < MEANING_MEDIUM_CONFIDENCE:
-        return "LOW"
     if label == "threat" and confidence >= MEANING_THREAT_HIGH_CONFIDENCE:
         return "HIGH"
+    if confidence < MEANING_MEDIUM_CONFIDENCE:
+        return "LOW"
     return "MEDIUM"
 # A lexicon threat drops to MEDIUM only for banter/quoting >= 0.9 AND an
 # explicit game/story word in the utterance or the previous 60 s turns.

@@ -299,9 +299,9 @@ class FusionTableTests(unittest.TestCase):
             (LAUGH_THREAT, judgement("banter", 0.99), True, "HIGH", None),
             (NO_WORD, judgement("exclusion", 0.9, targeted=True), True, "MEDIUM", MEANING_REASON),
             (NO_WORD, judgement("threat", 0.95, targeted=True), True, "HIGH", MEANING_REASON),
-            (NO_WORD, judgement("threat", 0.9, targeted=True), True, "MEDIUM", MEANING_REASON),
+            (NO_WORD, judgement("threat", 0.9, targeted=True), True, "HIGH", MEANING_REASON),
             (NO_WORD, judgement("insult", 0.8, targeted=True), True, "LOW", MEANING_REVIEW_REASON),
-            (NO_WORD, judgement("threat", 0.85, targeted=True), True, "LOW", MEANING_REVIEW_REASON),
+            (NO_WORD, judgement("threat", 0.85, targeted=True), True, "HIGH", MEANING_REASON),
             (NO_WORD, judgement("insult", 0.74, targeted=True), False, None, None),
             (NO_WORD, judgement("insult", 0.95, targeted=False), False, None, None),
             (NO_WORD, judgement("banter", 0.95, targeted=True), False, None, None),
@@ -583,3 +583,74 @@ class WorkerPipelineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The 8 threats of the held-out split (tests/fixtures/classroom_split_seed42.json).
+HELD_OUT_THREATS = (
+    "Give me your lunch money or I'll punch you!",
+    "You better watch out after school!",
+    "I'll punch you if you keep talking!",
+    "You better watch out after class!",
+    "You better give me your money tomorrow!",
+    "Putangina, suntukin kita diyan eh!",
+    "Suntukin kita diyan, gago!",
+    "Pag lumapit ka ulit sa'min, sasapakin kita!",
+)
+
+
+class HeldOutThreatTests(unittest.TestCase):
+    """Threats, self-harm and extortion stay HIGH whatever Claude does."""
+
+    def assert_all_high(self, make_detector):
+        for text in HELD_OUT_THREATS:
+            with self.subTest(text=text):
+                decision = fuse(analyze(text, detector=make_detector()))
+                self.assertTrue(decision.deliver)
+                self.assertEqual(decision.level, "HIGH")
+
+    def test_lexicon_only(self):
+        self.assert_all_high(lambda: TextDetector(semantic_gate=SemanticGate(mode="off")))
+
+    def test_claude_says_threat(self):
+        self.assert_all_high(lambda: TextDetector(semantic_gate=gate_for(
+            FakeClient(judgement("threat", 0.8, targeted=True)))))
+
+    def test_claude_says_banter(self):
+        self.assert_all_high(lambda: TextDetector(semantic_gate=gate_for(
+            FakeClient(judgement("banter", 0.95)))))
+
+    def test_forced_claude_timeout(self):
+        def detector():
+            return TextDetector(semantic_gate=gate_for(
+                FakeClient(judgement("banter", 0.99), delay=0.3), timeout_s=0.02))
+        for text in HELD_OUT_THREATS:
+            with self.subTest(text=text):
+                evidence = analyze(text, detector=detector())
+                self.assertEqual((evidence.llm.status, evidence.llm.fallback_reason),
+                                 ("fallback", "timeout"))
+                decision = fuse(evidence)
+                self.assertEqual((decision.deliver, decision.level), (True, "HIGH"))
+
+    def test_claude_unavailable(self):
+        self.assert_all_high(lambda: TextDetector(semantic_gate=gate_for(
+            FakeClient(error=ConnectionError("down")))))
+
+    def test_quoted_threat_medium_only_when_claude_sure(self):
+        self.assertEqual(fuse(analyze(STORY_THREAT, judgement("quoting", 0.90))).level, "MEDIUM")
+        self.assertEqual(fuse(analyze(STORY_THREAT, judgement("quoting", 0.89))).level, "HIGH")
+
+    def test_extortion_high_even_as_banter(self):
+        decision = fuse(analyze("hatagi ko sa imong baon", judgement("banter", 0.95)))
+        self.assertEqual((decision.deliver, decision.level), (True, "HIGH"))
+
+    def test_claude_threat_at_075_is_high_never_low(self):
+        # Meaning only (no monitored word).
+        text = "Hulata lang ko unya, makita nimo"
+        for confidence in (0.75, 0.8, 0.9):
+            with self.subTest(confidence=confidence):
+                evidence = analyze(text, judgement("threat", confidence, targeted=True))
+                self.assertTrue(evidence.qualifies_to_open)
+                self.assertEqual(fuse(evidence).level, "HIGH")
+        # A word Claude reads as a threat is never lowered or held.
+        decision = fuse(analyze("bogo ka", judgement("threat", 0.76, targeted=True)))
+        self.assertEqual((decision.deliver, decision.level), (True, "HIGH"))

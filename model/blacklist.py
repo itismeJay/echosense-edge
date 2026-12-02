@@ -197,6 +197,8 @@ HARD_TRIGGERS = {
     "lagot ka", "lagot ka sa akin", "lagot ka sa'kin", "lagot ka sa kin",
     "bubugbugin kita", "bubugbugin ka", "bugbugin kita",
     "susuntukin kita", "susuntukin ka", "sasapakin kita",
+    "suntukin kita", "suntukin ka", "sapakin kita", "sapakin ka",
+    "watch out after school", "watch out after class",
     "bugbugon tika", "bugbugon taka", "bugbugon ka nako", "bugbogon tika",
     "ayaw mong masaktan", "gusto mong masaktan", "gusto mo bang masaktan",
     "gusto mong masuntok", "gusto mo bang masuntok",

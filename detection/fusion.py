@@ -13,6 +13,7 @@ from detection.llm_semantic import (
     BANTER_MIN_CONFIDENCE,
     THREAT_REVIEW_LABELS,
     THREAT_REVIEW_MIN_CONFIDENCE,
+    is_threat_judgement,
     meaning_only_severity,
 )
 from detection.soundalike import FUZZY_PROVENANCE
@@ -49,7 +50,12 @@ MEANING_REVIEW_REASON = "possible concern \u2014 check context"
 DISTRESS_REASON = "possible victim distress"
 REPEATED_REASON = "repeated"
 THREAT_REVIEW_REASON = "possible game/story talk \u2014 check context"
-_THREAT_CATEGORIES = ("threat_like_phrase", "self_harm_directive")
+# Word-list categories that are always HIGH (threats, self-harm, extortion),
+# also with Claude timed out or unavailable.
+_THREAT_CATEGORIES = (
+    "threat_like_phrase", "self_harm_directive", "extortion",
+    "v5_threat", "v5_self_harm",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,10 +222,13 @@ def apply_semantic_rules(
 ):
     """Claude-judgement and repetition rules on top of the lexicon decision.
 
-    Lexicon threat         HIGH; banter/quoting >= 0.9 + game/story word -> MEDIUM
+    Lexicon threat         HIGH (threat/self-harm/extortion, also when Claude
+                           times out); banter/quoting >= 0.9 + game/story
+                           word -> MEDIUM, never lower
+    Claude threat >= 0.75  HIGH (word or meaning-only), never LOW
     word + banter >= 0.8   LOW "possible joking/banter" (never dropped),
                            unless angry tone + targeted: stays HIGH
-    meaning-only           conf >= 0.90 MEDIUM (threat >= 0.95 HIGH), 0.75-0.90
+    meaning-only           conf >= 0.90 MEDIUM (threat >= 0.75 HIGH), 0.75-0.90
                            LOW "possible concern", below 0.75 no alert (caller)
     distress / crying      +1 level (reaction in a different utterance:
                            ``others`` in this incident, or a previous turn
@@ -236,8 +245,11 @@ def apply_semantic_rules(
         any(categories.get(name) for name in _THREAT_CATEGORIES)
         and not fuzzy_only(text_item)
     )
+    claude_threat = is_threat_judgement(judgement)
     banter = False
-    if lexicon_threat:
+    if claude_threat and not lexicon_threat:
+        level = HIGH
+    elif lexicon_threat:
         level = HIGH
         if (
             ok
@@ -295,6 +307,8 @@ def apply_semantic_rules(
         )
     if lexicon_threat and SEVERITY_ORDER[level] < SEVERITY_ORDER[MEDIUM]:
         level = MEDIUM
+    if claude_threat and not lexicon_threat:
+        level = HIGH
     supporting.extend(_semantic_evidence(
         judgement, banter=banter, repeated=text_item.pattern_repeated,
         distress=distress,
@@ -359,17 +373,18 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
     )
     hold = decision.hold
     judgement = text_item.llm
-    if hold and (
+    if hold and (is_threat_judgement(judgement) or (
         judgement is not None and judgement.ok
         and judgement.label in LLM_HARMFUL_LABELS and judgement.targeted
         and meaning_only_severity(judgement.label, judgement.confidence)
-    ):
+    )):
         # The v5 rule was not met, but Claude reads a targeted insult/threat.
         hold = None
     level = decision.level
     if (
         hold is None and level == LOW
         and decision.context_downgrade in ("self_directed", "about_object")
+        and not is_threat_judgement(judgement)
         and not (
             judgement is not None and judgement.ok
             and judgement.label in LLM_HARMFUL_LABELS and judgement.targeted
