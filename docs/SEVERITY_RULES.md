@@ -33,9 +33,10 @@ After the word rules, an alert a word already opened can move one level:
   noise floor and louder than usual speech raises an insult one level ("said
   loudly"); speech barely above the floor and much softer than usual lowers it
   one level, never below LOW ("said softly"). Normal voice: no change.
-- Playful vs real (A5, `ECHOSENSE_PLAYFUL_DISTRESS`): Claude's banter label or
-  time-linked YAMNet laughter (not called harmful by Claude), with no victim
-  reaction, lowers one level, never below LOW ("possibly a game — check").
+- Playful vs real (A5, `ECHOSENSE_PLAYFUL_DISTRESS`): only Claude's banter label
+  lowers (existing rule). Laughter alone never lowers (aimed insult + laughter
+  stays MEDIUM, "mocking with laughter"); it adds "laughter heard — check if
+  game or mocking".
   The victim saying stop/ayaw/tama na/hunong/undang/tigil na/stop it, crying,
   or another aimed insult in the same incident raises one level. Distress
   wins over playful.

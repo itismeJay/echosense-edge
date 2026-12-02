@@ -7,7 +7,7 @@ import os
 import unittest
 
 from detection.context_adjust import (
-    CRYING_NOTE, PLAYFUL_REASON, REACTION_NOTE, REPEAT_NOTE, is_reaction,
+    CRYING_NOTE, LAUGHTER_NOTE, PLAYFUL_REASON, REACTION_NOTE, REPEAT_NOTE, is_reaction,
 )
 from detection.evidence import LLMJudgement
 from detection.fusion import fuse_event_evidence
@@ -53,18 +53,26 @@ class ReactionWordsTests(unittest.TestCase):
 
 
 class PlayfulTests(unittest.TestCase):
-    def test_laughter_lowers_one_level_and_is_still_sent(self):
-        for text in AIMED:
+    def test_laughter_alone_never_lowers(self):
+        # "Bogo ka" aimed + laughter, no Haiku: mocking with laughter, MEDIUM.
+        for text in ("Bogo ka",) + AIMED:
             with self.subTest(text=text):
                 decision = fuse(heard(text, tone=LAUGH))
-                self.assertEqual(decision.level, "LOW")
+                self.assertEqual(decision.level, "MEDIUM")
                 self.assertTrue(decision.deliver)
-                self.assertIn(PLAYFUL_REASON, decision.reasons)
+                self.assertNotIn(PLAYFUL_REASON, decision.reasons)
+                self.assertIn(LAUGHTER_NOTE, decision.reasons)
+                self.assertIn("mocking with laughter", decision.summary.lower())
 
     def test_laughter_with_harmful_ai_label_is_not_playful(self):
         decision = fuse(heard("bogo ka", tone=LAUGH, llm=judged("insult")))
         self.assertEqual(decision.level, "MEDIUM")
         self.assertNotIn(PLAYFUL_REASON, decision.reasons)
+
+    def test_banter_with_angry_aimed_tone_stays_high(self):
+        from tests.tone_helpers import ANGRY_SHOUT
+        decision = fuse(heard("bogo ka", tone=ANGRY_SHOUT, llm=judged("banter")))
+        self.assertEqual(decision.level, "HIGH")
 
     def test_banter_label_never_drops_below_low(self):
         decision = fuse(heard("bogo ka", llm=judged("banter")))
@@ -123,11 +131,12 @@ class CombinedCapTests(unittest.TestCase):
         decision = fuse(heard("yawa", tone=LOUD), heard("undang", at=1.0))
         self.assertEqual(decision.level, "MEDIUM")
 
-    def test_loud_plus_playful_cancel(self):
+    def test_loud_with_laughter_still_raises(self):
         decision = fuse(heard("bogo ka", tone=LAUGH_LOUD))
-        self.assertEqual(decision.level, "MEDIUM")
+        self.assertEqual(decision.level, "HIGH")
+        self.assertIn(LAUGHTER_NOTE, decision.reasons)
 
-    def test_soft_plus_playful_is_one_level(self):
+    def test_soft_with_laughter_is_one_level(self):
         soft_laugh = dict(SOFT, yamnet=LAUGH["yamnet"])
         decision = fuse(heard("you're so stupid", tone=soft_laugh))
         self.assertEqual(decision.level, "LOW")

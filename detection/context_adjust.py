@@ -6,9 +6,11 @@ moves the level of an alert a word already opened:
 
     A6 loud (clearly above the room noise floor)  insult +1 "said loudly"
     A6 soft (well below normal speech)            insult -1 "said softly"
-    A5 playful: Claude banter label, or laughter  -1 "possibly a game — check"
-       (YAMNet, time-linked) that Claude does not call harmful, and no
-       victim reaction
+    A5 playful: Claude banter label only (the existing >= 0.8 rule in
+       fusion.apply_semantic_rules lowers it; never with angry tone + aimed).
+       Laughter alone never lowers: aimed insult + laughter stays MEDIUM
+       ("mocking with laughter") and gets the note "laughter heard — check
+       if game or mocking".
     A5 distress: the victim says stop/ayaw/tama na/hunong/undang/tigil na/
        stop it (a different utterance), crying, or another aimed insult in
        the same incident                          +1 with the reason
@@ -30,7 +32,6 @@ import os
 import re
 
 from detection import tone_vote
-from detection.evidence import LLM_HARMFUL_LABELS
 from detection.llm_semantic import (
     BANTER_LABELS,
     BANTER_MIN_CONFIDENCE,
@@ -41,6 +42,8 @@ from detection.severity import HIGH, LOW, MEDIUM, is_targeted
 LOUD_REASON = "said loudly"
 SOFT_REASON = "said softly"
 PLAYFUL_REASON = "possibly a game — check"
+LAUGHTER_NOTE = "laughter heard — check if game or mocking"
+PRIOR_ANGRY_BANTER_REASON = "angry insult (AI suggested joking — check)"
 REACTION_NOTE = "victim said stop"
 CRYING_NOTE = "crying heard"
 REPEAT_NOTE = "repeated insults in this incident"
@@ -50,8 +53,6 @@ PRIOR_DISTRESS_REASONS = frozenset({
     "possible victim distress", "promoted_by:targeted_repetition",
 })
 PRIOR_BANTER_REASON = "possible joking/banter — check context"
-# Claude's harmful label at this confidence means laughter is mocking.
-HARMFUL_MIN_CONFIDENCE = 0.6
 
 _STEPS = (LOW, MEDIUM, HIGH)
 
@@ -131,16 +132,19 @@ def distress_signs(text_item, others, *, crying=False):
     return notes
 
 
-def playful_signs(text_item, vote, *, linked_laughter=False):
+def playful_signs(text_item):
+    """Claude's banter label (>= 0.8): the only sign that may lower."""
+
     judgement = getattr(text_item, "llm", None)
-    ok = judgement is not None and judgement.ok
-    if ok and judgement.label in BANTER_LABELS and judgement.confidence >= BANTER_MIN_CONFIDENCE:
-        return True
-    laughter = linked_laughter or "yamnet" in getattr(vote, "laughter_sources", ())
-    harmful = ok and judgement.label in LLM_HARMFUL_LABELS and (
-        judgement.confidence >= HARMFUL_MIN_CONFIDENCE
+    return bool(
+        judgement is not None and judgement.ok
+        and judgement.label in BANTER_LABELS
+        and judgement.confidence >= BANTER_MIN_CONFIDENCE
     )
-    return bool(laughter and not harmful)
+
+
+def laughter_heard(vote, *, linked_laughter=False):
+    return bool(linked_laughter or "yamnet" in getattr(vote, "laughter_sources", ()))
 
 
 def adjust_level(
@@ -174,12 +178,13 @@ def adjust_level(
         loud_step, loud_note = -1, SOFT_REASON
 
     # A5 step.
-    distress_notes, playful = [], False
+    distress_notes, playful, laughing = [], False, False
     prior_distress = bool(prior & PRIOR_DISTRESS_REASONS)
     if playful_distress_enabled() and text_item is not None:
         distress_notes = distress_signs(text_item, others, crying=crying)
         if not distress_notes and not prior_distress:
-            playful = playful_signs(text_item, vote, linked_laughter=linked_laughter)
+            playful = playful_signs(text_item)
+            laughing = laughter_heard(vote, linked_laughter=linked_laughter)
         if playful:
             supporting.append("a5_playful_signs")
         if distress_notes:
@@ -195,7 +200,9 @@ def adjust_level(
         if loud_note and loud_step > 0:
             supporting.append("loudness_capped:one_level_total")
     else:
-        playful_step = -1 if playful and PRIOR_BANTER_REASON not in prior else 0
+        playful_step = -1 if (
+            playful and not prior & {PRIOR_BANTER_REASON, PRIOR_ANGRY_BANTER_REASON}
+        ) else 0
         step = max(-1, min(1, playful_step + loud_step))
         if step > 0:
             notes.append(loud_note)
@@ -214,6 +221,9 @@ def adjust_level(
         # Already at the top/bottom: keep a playful note (still worth a check),
         # drop the others.
         notes = [note for note in notes if note == PLAYFUL_REASON]
+    if laughing:
+        # Laughter never moves the level; a teacher decides game or mocking.
+        notes.append(LAUGHTER_NOTE)
     for note in notes:
         summary = _note(summary, note)
     return ContextAdjustment(new_level, tuple(notes), tuple(supporting), summary)
