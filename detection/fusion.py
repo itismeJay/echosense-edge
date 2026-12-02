@@ -18,7 +18,7 @@ from detection.llm_semantic import (
     meaning_only_severity,
 )
 from detection.soundalike import FUZZY_PROVENANCE
-from detection import tone_vote
+from detection import context_adjust, tone_vote
 from detection.text_detector import FUZZY_REVIEW_REASON
 from detection.severity import (
     HIGH,
@@ -411,6 +411,22 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
         others=others,
         repeat_counted=bool(set(decision.reasons) & V5_REPEAT_REASONS),
     )
+    adjusted = context_adjust.adjust_level(
+        level,
+        signals=text_item.tone_signals,
+        vote=vote,
+        categories=decision.term_categories,
+        summary=summary,
+        threat=is_threat_judgement(judgement) or (
+            any(decision.term_categories.get(name) for name in _THREAT_CATEGORIES)
+            and not fuzzy_only(text_item)
+        ),
+        review=fuzzy_only(text_item) or bool(text_item.review_reasons),
+        held=hold is not None,
+    )
+    level, summary = adjusted.level, adjusted.summary
+    semantic_reasons.extend(adjusted.reasons)
+    semantic_supporting.extend(adjusted.supporting)
     if text_item.media_lower and level != LOW:
         level = LOW if level == MEDIUM else MEDIUM
         semantic_reasons.append("media_playing:lowered_one_level")

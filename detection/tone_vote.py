@@ -138,3 +138,64 @@ def vote(signals=None, audio_tags=(), *, linked_laughter_score=0.0,
         laughter_sources=tuple(sources),
         audio_tags=tags,
     )
+
+
+# ------------------------------------------------------------ loudness (A6)
+LOUD = "loud"
+SOFT = "soft"
+NORMAL = "normal"
+UNKNOWN = "unknown"
+
+
+def _env_flag(env, name, default):
+    value = str(env.get(name) or "").strip().lower()
+    if not value:
+        return bool(default)
+    return value in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True, slots=True)
+class LoudnessThresholds:
+    """Loud/soft relative to the room noise floor, never absolute dB.
+
+    loud = speech >= loud_db above the room floor AND (speech baseline not
+           known yet OR >= loud_ratio x the recent-speech median)
+    soft = speech <= soft_db above the room floor AND <= soft_ratio x the
+           recent-speech median (the median must be known, so a far
+           microphone never makes a whole class "soft")
+    """
+
+    enabled: bool = True
+    loud_db: float = 25.0
+    loud_ratio: float = 1.5
+    soft_db: float = 8.0
+    soft_ratio: float = 0.6
+
+    @classmethod
+    def from_environment(cls, environ=None):
+        env = os.environ if environ is None else environ
+        base = cls()
+        return cls(
+            enabled=_env_flag(env, "ECHOSENSE_LOUDNESS_SEVERITY", base.enabled),
+            loud_db=_env_float(env, "ECHOSENSE_LOUD_SNR_DB", base.loud_db),
+            loud_ratio=_env_float(env, "ECHOSENSE_LOUD_SPEECH_RATIO", base.loud_ratio),
+            soft_db=_env_float(env, "ECHOSENSE_SOFT_SNR_DB", base.soft_db),
+            soft_ratio=_env_float(env, "ECHOSENSE_SOFT_SPEECH_RATIO", base.soft_ratio),
+        )
+
+
+def loudness(signals=None, thresholds=None):
+    """(LOUD | SOFT | NORMAL | UNKNOWN, snr_db) of one utterance clip."""
+
+    thresholds = thresholds or LoudnessThresholds.from_environment()
+    rms = (signals or {}).get("rms") or {}
+    snr = rms.get("snr_db")
+    ratio = rms.get("ratio")
+    if snr is None:
+        return UNKNOWN, None
+    snr = float(snr)
+    if snr >= thresholds.loud_db and (ratio is None or ratio >= thresholds.loud_ratio):
+        return LOUD, snr
+    if snr <= thresholds.soft_db and ratio is not None and ratio <= thresholds.soft_ratio:
+        return SOFT, snr
+    return NORMAL, snr

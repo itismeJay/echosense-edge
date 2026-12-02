@@ -25,6 +25,18 @@ Dictionary `match_type` continues to mean word/phrase shape. Separate internal
 provenance records whether evidence was original ASR text, a trusted spelling
 alias, an explicit curated mishearing, or a fuzzy/unsupported correction.
 
+## How it was said (detection/context_adjust.py)
+
+After the word rules, an alert a word already opened can move one level:
+
+- Loudness (A6, `ECHOSENSE_LOUDNESS_SEVERITY`): speech clearly above the room
+  noise floor and louder than usual speech raises an insult one level ("said
+  loudly"); speech barely above the floor and much softer than usual lowers it
+  one level, never below LOW ("said softly"). Normal voice: no change.
+
+Threats, self-harm and extortion stay HIGH; slurs keep their own rules;
+uncertain/review matches and phrases held as not aimed are not changed.
+
 ## Compatibility
 
 The edge uses `LOW`, `MEDIUM`, and `HIGH` internally. The current production API
