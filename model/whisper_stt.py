@@ -1,6 +1,7 @@
 from collections import deque
 import json
 import math
+import os
 import queue
 import threading
 import time
@@ -853,7 +854,12 @@ def _recorder_loop():
             # transcribed room hum. 3 marked it 1% and still caught all 82
             # recorded test phrases (2026-11-04).
             webrtc_sensitivity=3,
-            post_speech_silence_duration=0.45,
+            # End-of-speech pause. 0.30 s cut no more phrases than 0.45 s on
+            # the noise-bench subset (1/112 both, tools/vad_pause_test.py,
+            # 2026-12-02) and closes each utterance 0.15 s sooner.
+            post_speech_silence_duration=float(
+                os.environ.get("ECHOSENSE_VAD_END_PAUSE_S") or 0.30
+            ),
             min_length_of_recording=0.5,
             min_gap_between_recordings=0.1,
             on_recording_start=_recording_limiter.on_recording_start,

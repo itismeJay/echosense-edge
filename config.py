@@ -621,6 +621,12 @@ DASHBOARD_TEST_VERIFY_POLL_SECONDS = _environment_float(
 # values and remain environment-configurable for later classroom tuning.
 DETECTION_RUNTIME = detection_runtime_config_from_environment()
 SEMANTIC_RUNTIME = semantic_runtime_config_from_environment()
+# Send an alert before Claude answers when it is HIGH whatever Claude says
+# (threats, self-harm, extortion without game/story words, ...).
+SEND_HIGH_BEFORE_SEMANTIC = parse_boolean(
+    os.environ.get("ECHOSENSE_SEND_HIGH_BEFORE_SEMANTIC"),
+    default=True,
+)
 SAMPLE_RATE = DETECTION_RUNTIME.sample_rate
 CHUNK_SIZE = DETECTION_RUNTIME.frame_samples
 CHANNELS = DETECTION_RUNTIME.channels

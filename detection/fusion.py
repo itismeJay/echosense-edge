@@ -14,6 +14,7 @@ from detection.llm_semantic import (
     THREAT_REVIEW_LABELS,
     THREAT_REVIEW_MIN_CONFIDENCE,
     is_threat_judgement,
+    SENT_EARLY_REASON,
     meaning_only_severity,
 )
 from detection.soundalike import FUZZY_PROVENANCE
@@ -211,6 +212,9 @@ def _semantic_evidence(judgement, *, banter, repeated, distress=False):
             items.append(
                 f"semantic_fallback:lexicon_only:{judgement.fallback_reason[:60]}"
             )
+        elif judgement.fallback_reason == SENT_EARLY_REASON:
+            # Sent before Claude answered: no Claude answer could change it.
+            items.append("semantic_pending:sent_before_ai_check")
     items.append(f"semantic_banter:{str(banter).lower()}")
     items.append(f"semantic_repeated:{str(repeated).lower()}")
     return items

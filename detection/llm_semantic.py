@@ -53,6 +53,8 @@ MEANING_THREAT_HIGH_CONFIDENCE = 0.75
 BANTER_MIN_CONFIDENCE = 0.80    # monitored word + banter/friendly slang -> LOW
 THREAT_REVIEW_MIN_CONFIDENCE = 0.90  # lexicon threat: quoting/negation -> MEDIUM
 BANTER_LABELS = frozenset({"banter", "friendly_slang"})
+# LLMJudgement.fallback_reason of an alert sent before Claude answered.
+SENT_EARLY_REASON = "sent_early"
 
 
 def is_threat_judgement(judgement) -> bool:
@@ -558,6 +560,24 @@ class RepetitionTracker:
             )
             self._items.append((float(now), families))
         return similar
+
+    def peek(self, families, now: float) -> int:
+        """What ``observe`` would return, without recording anything."""
+
+        families = frozenset(str(item).lower() for item in families or ())
+        if not families:
+            return 0
+        with self._lock:
+            return 1 + max(
+                (
+                    sum(
+                        1 for mono, old in self._items
+                        if family in old and now - mono <= self.window_s
+                    )
+                    for family in families
+                ),
+                default=0,
+            )
 
     def repeated(self, families, now: float) -> bool:
         return self.observe(families, now) >= self.threshold

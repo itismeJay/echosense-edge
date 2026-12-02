@@ -7,6 +7,7 @@ import threading
 from audio.led_indicator import LEDIndicator
 from audio.shared_source import PyAudioSharedSource
 from config import (
+    SEND_HIGH_BEFORE_SEMANTIC,
     ACOUSTIC_DEGRADED_MODE,
     API_URL,
     DASHBOARD_TEST_EXPECTED_BACKEND_ORIGIN,
@@ -202,6 +203,10 @@ class EdgeRuntime:
                 text_detector,
                 consume_transcription_result,
                 self.coordinator.submit_text,
+                early_check=(
+                    self.coordinator.high_whatever_claude_says
+                    if SEND_HIGH_BEFORE_SEMANTIC else None
+                ),
             ),
         ]
         for worker in self.workers:

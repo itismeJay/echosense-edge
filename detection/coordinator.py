@@ -145,6 +145,37 @@ class EventCoordinator:
             return None
         return last
 
+    def high_whatever_claude_says(self, variants):
+        """True when the evidence is delivered as HIGH under every variant.
+
+        ``variants`` is one text evidence with each answer Claude could give
+        (TextDetector.early_variants). Fused like the incident it would join
+        (or open), with the acoustic windows it would link to. HIGH is the
+        top level, so a later answer could not change the alert.
+        """
+
+        window = self.config.corroboration_window_seconds
+        with self._lock:
+            active = self._active
+            texts = tuple(active.text_evidence) if active is not None else ()
+            acoustic = tuple(self._recent_acoustic)
+            if active is not None:
+                acoustic = tuple({
+                    self._acoustic_identity(item): item
+                    for item in tuple(active.acoustic_evidence) + acoustic
+                }.values())
+        for variant in variants:
+            items = texts + (variant,)
+            fusion = fuse_event_evidence(
+                items,
+                tuple(linked_acoustic(items, acoustic, window)),
+                duration_seconds=0.0,
+                config=self.config,
+            )
+            if not fusion.deliver or fusion.level != "HIGH":
+                return False
+        return bool(variants)
+
     def _new_active(self, trigger_type, wall_time, mono_time):
         event_id = self._event_id_factory()
         hard_deadline = mono_time + self.config.max_event_seconds

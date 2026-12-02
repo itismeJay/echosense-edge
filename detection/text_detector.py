@@ -7,10 +7,11 @@ from datetime import datetime, timezone
 import threading
 import time
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from detection.evidence import (
     LLM_HARMFUL_LABELS,
+    LLM_LABELS,
     DetectedTermProvenance,
     LLMJudgement,
     MatchedTermEvidence,
@@ -22,6 +23,7 @@ from detection.llm_semantic import (
     meaning_only_severity,
     RecentTurns,
     RepetitionTracker,
+    SENT_EARLY_REASON,
     insult_families,
     meaning_family,
     SemanticGate,
@@ -57,6 +59,9 @@ MEDIA_CONFIRM_LABELS = frozenset({"insult", "threat"})
 MEDIA_CONFIRM_MIN_CONFIDENCE = 0.6
 MEDIA_SUPPRESSED_REASON = "suppressed:media_playing_not_aimed"
 MEDIA_KEPT_REASON = "media_playing:kept"
+
+
+_RESOLVE = object()
 
 
 @dataclass(slots=True)
@@ -430,18 +435,85 @@ class TextDetector:
             soundalike_only=soundalike_only, review_terms=review_terms,
         )
 
-    def complete(self, pending: PendingText) -> TextEvidence:
-        """Wait for the semantic judgement (bounded) and build the evidence."""
+    def early_candidate(self, pending: PendingText) -> bool:
+        """Claude is pending and only fusion could still let it change things.
+
+        Excludes every gate in ``complete`` that reads Claude's answer
+        (sound-alike confirmation, review terms, media, noisy audio) and
+        anything that has not opened yet (by-meaning alerts).
+        """
+
+        fields = pending.fields
+        return bool(
+            pending.handle is not None
+            and fields["qualifies_to_open"]
+            and not pending.soundalike_only
+            and not pending.review_terms
+            and not fields["media_classes"]
+            and (
+                noisy_snr_threshold_db() <= 0
+                or fields["baseline_severity"] == "HIGH"
+            )
+        )
+
+    @staticmethod
+    def early_variants(evidence: TextEvidence):
+        """The evidence with every answer Claude could give, for the check
+        that none of them would change the alert."""
+
+        return tuple(
+            replace(evidence, llm=LLMJudgement(
+                status="classified", label=label, targeted=targeted,
+                victim_distress=distress, confidence=confidence,
+            ))
+            for label in sorted(LLM_LABELS)
+            for targeted in (False, True)
+            for distress in (False, True)
+            for confidence in (0.5, 0.76, 0.81, 0.86, 0.91, 1.0)
+        )
+
+    def try_early(self, pending: PendingText, high_check):
+        """Evidence to send now, before Claude answers, or None to wait.
+
+        Only when ``high_check`` (EventCoordinator.high_whatever_claude_says)
+        finds it HIGH under every answer Claude could give: threats,
+        self-harm and extortion words without game/story talk, and anything
+        else no answer could lower. Claude's answer is then only logged.
+        """
+
+        if not self.early_candidate(pending):
+            return None
+        early = LLMJudgement(status="skipped", fallback_reason=SENT_EARLY_REASON)
+        trial = self.complete(pending, judgement=early, commit=False)
+        if not trial.qualifies_to_open or not high_check(self.early_variants(trial)):
+            return None
+        evidence = self.complete(pending, judgement=early)
+        future = pending.handle[0]
+        future.add_done_callback(_log_late_judgement)
+        print("[TEXT] sent_early=true reason=high_whatever_claude_says")
+        return evidence
+
+    def complete(
+        self, pending: PendingText, judgement=_RESOLVE, *, commit=True,
+    ) -> TextEvidence:
+        """Wait for the semantic judgement (bounded) and build the evidence.
+
+        ``judgement`` given: build with it instead of waiting (``None`` =
+        no answer yet, the alert is sent before Claude answers).
+        """
 
         fields = dict(pending.fields)
         media_aimed = fields.pop("_media_aimed", False)
         snr_db = fields.pop("_snr_db", None)
         reasons = list(pending.reasons)
-        judgement = None
-        if pending.handle is not None:
+        if judgement is not _RESOLVE:
+            pass
+        elif pending.handle is not None:
             judgement = self.semantic_gate.resolve(pending.handle)
         elif self.semantic_gate.available:
             judgement = LLMJudgement(status="skipped")
+        else:
+            judgement = None
         qualifies = fields["qualifies_to_open"]
         aimed = has_aimed_marker(fields.get("match_text") or fields["transcript"])
         # Only when Claude answered: without it the lexicon rules stand.
@@ -536,9 +608,9 @@ class TextDetector:
                     judgement.label,
                     fields.get("match_text") or fields.get("transcript"),
                 )
-            pattern_repeat_count = self._repetition.observe(
-                families, fields["observed_monotonic"],
-            )
+            pattern_repeat_count = (
+                self._repetition.observe if commit else self._repetition.peek
+            )(families, fields["observed_monotonic"])
             pattern_repeated = pattern_repeat_count >= self._repetition.threshold
         if judgement is not None and judgement.status == "fallback":
             reasons.append(f"semantic_fallback:{judgement.fallback_reason[:60]}")
@@ -551,6 +623,8 @@ class TextDetector:
             "pattern_repeated": pattern_repeated,
             "pattern_repeat_count": pattern_repeat_count,
         })
+        if not commit:
+            return evidence
         self.evidence_count += 1
         print(
             f"[TEXT_EVIDENCE] count={self.evidence_count} "
@@ -595,6 +669,21 @@ def _from_soundalike_only(term, provenance, corrections):
     return True
 
 
+def _log_late_judgement(future):
+    """Claude's answer for an alert already sent (the backend has no update
+    call for alerts, so it stays in the local log)."""
+
+    try:
+        judgement = future.result()
+        print(
+            f"[SEMANTIC] late_answer label={judgement.label} "
+            f"confidence={judgement.confidence:.2f} "
+            f"targeted={str(judgement.targeted).lower()} alert_already_sent=true"
+        )
+    except Exception as exc:
+        print(f"[SEMANTIC] late_answer error={type(exc).__name__} alert_already_sent=true")
+
+
 def _record_latency(utterance_id, submission):
     if not utterance_id:
         return
@@ -612,12 +701,22 @@ class TextDetectorWorker:
     With the semantic classifier on, one thread prepares utterances and starts
     their Claude calls while a second waits for each judgement in arrival
     order, so several calls overlap and evidence order is preserved.
+
+    ``early_check`` (EventCoordinator.high_whatever_claude_says): an
+    utterance that is HIGH whatever Claude answers is submitted at once,
+    without waiting for Claude, when no earlier utterance is still waiting.
     """
 
-    def __init__(self, detector, result_consumer, evidence_consumer, *, max_in_flight=4):
+    def __init__(
+        self, detector, result_consumer, evidence_consumer, *,
+        max_in_flight=4, early_check=None,
+    ):
         self.detector = detector
         self.result_consumer = result_consumer
         self.evidence_consumer = evidence_consumer
+        self.early_check = early_check
+        self._in_flight = 0
+        self._in_flight_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._threads = []
         self._pending = None
@@ -676,6 +775,10 @@ class TextDetectorWorker:
                 if result is None:
                     continue
                 pending = self.detector.prepare(result)
+                if self._send_early(result, pending):
+                    continue
+                with self._in_flight_lock:
+                    self._in_flight += 1
                 while not self._stop_event.is_set():
                     try:
                         self._pending.put((result, pending), timeout=0.2)
@@ -694,11 +797,28 @@ class TextDetectorWorker:
                     result, pending = self._pending.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                evidence = self.detector.complete(pending)
-                submission = self.evidence_consumer(evidence)
+                try:
+                    evidence = self.detector.complete(pending)
+                    submission = self.evidence_consumer(evidence)
+                finally:
+                    with self._in_flight_lock:
+                        self._in_flight -= 1
                 _record_latency(result.get("event_id"), submission)
         except Exception as exc:
             self._fail(exc)
+
+    def _send_early(self, result, pending):
+        if self.early_check is None:
+            return False
+        with self._in_flight_lock:
+            if self._in_flight:
+                return False  # keep arrival order behind a pending Claude call
+        evidence = self.detector.try_early(pending, self.early_check)
+        if evidence is None:
+            return False
+        submission = self.evidence_consumer(evidence)
+        _record_latency(result.get("event_id"), submission)
+        return True
 
     def stop(self):
         self._stop_event.set()

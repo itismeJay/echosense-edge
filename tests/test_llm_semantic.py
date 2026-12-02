@@ -654,3 +654,111 @@ class HeldOutThreatTests(unittest.TestCase):
         # A word Claude reads as a threat is never lowered or held.
         decision = fuse(analyze("bogo ka", judgement("threat", 0.76, targeted=True)))
         self.assertEqual((decision.deliver, decision.level), (True, "HIGH"))
+
+
+def stt_result(text):
+    from detection.transcript_quality import assess_transcript_quality
+    from model.blacklist import check_transcript
+
+    quality = assess_transcript_quality(text)
+    result = check_transcript(quality.checked_text, language="ceb")
+    result.update({
+        "transcribed_text": text,
+        "normalized_text": quality.normalized_text,
+        "language": "ceb",
+        "quality_accepted": quality.accepted,
+        "transcript_quality": quality,
+    })
+    return result
+
+
+class SendBeforeClaudeTests(unittest.TestCase):
+    """HIGH whatever Claude says -> sent at once; everything else waits."""
+
+    ANSWERS = (
+        None, judgement("banter", 0.99), judgement("quoting", 0.99),
+        judgement("friendly_slang", 0.95), judgement("none", 0.9),
+        judgement("threat", 0.9, targeted=True, distress=True),
+    )
+
+    def coordinator(self):
+        from detection.coordinator import EventCoordinator
+
+        incidents = []
+        coordinator = EventCoordinator(
+            finalizer=lambda incident: incidents.append(incident) or True,
+        )
+        return coordinator, incidents
+
+    def early(self, text, answer=None):
+        detector = TextDetector(semantic_gate=gate_for(FakeClient(answer)))
+        coordinator, _ = self.coordinator()
+        pending = detector.prepare(stt_result(text), observed_monotonic=0.0)
+        return detector.try_early(pending, coordinator.high_whatever_claude_says)
+
+    def test_threats_go_early_with_the_level_claude_would_give(self):
+        for text in (THREAT, *REAL_THREATS, *HELD_OUT_THREATS):
+            with self.subTest(text=text):
+                evidence = self.early(text)
+                self.assertIsNotNone(evidence)
+                early = fuse(evidence)
+                self.assertEqual((early.deliver, early.level), (True, "HIGH"))
+                self.assertIn("semantic_pending:sent_before_ai_check",
+                              early.supporting_evidence)
+                for answer in self.ANSWERS:
+                    waited = fuse(analyze(text, answer))
+                    self.assertEqual((waited.deliver, waited.level),
+                                     (early.deliver, early.level))
+
+    def test_claude_could_lower_so_it_waits(self):
+        for text in (GAME_THREAT, STORY_THREAT, INSULT, "bayot ka", NO_WORD):
+            with self.subTest(text=text):
+                self.assertIsNone(self.early(text))
+
+    def test_early_does_not_count_a_repeat_twice(self):
+        detector = TextDetector(semantic_gate=gate_for(FakeClient(None)))
+        coordinator, _ = self.coordinator()
+        counts = []
+        for at in (0.0, 30.0, 60.0):
+            pending = detector.prepare(stt_result(THREAT), observed_monotonic=at)
+            counts.append(detector.try_early(
+                pending, coordinator.high_whatever_claude_says,
+            ).pattern_repeat_count)
+        self.assertEqual(counts, [1, 2, 3])
+
+    def run_worker(self, texts, *, delay):
+        coordinator, incidents = self.coordinator()
+        detector = TextDetector(semantic_gate=gate_for(
+            FakeClient(judgement("banter", 0.99), delay=delay), timeout_s=5.0))
+        results = queue.Queue()
+        for text in texts:
+            results.put(stt_result(text))
+
+        def consume(timeout=0.0):
+            try:
+                return results.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
+        worker = TextDetectorWorker(
+            detector, consume, coordinator.submit_text,
+            early_check=coordinator.high_whatever_claude_says,
+        )
+        started = time.monotonic()
+        worker.start()
+        try:
+            deadline = started + 5.0
+            while not incidents and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return incidents, time.monotonic() - started
+        finally:
+            worker.stop()
+
+    def test_worker_sends_threat_without_waiting_for_claude(self):
+        incidents, elapsed = self.run_worker([THREAT], delay=1.5)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(incidents[0].severity, "HIGH")
+
+    def test_worker_keeps_order_behind_a_pending_call(self):
+        incidents, elapsed = self.run_worker([INSULT, THREAT], delay=0.6)
+        self.assertGreaterEqual(elapsed, 0.6)

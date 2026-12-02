@@ -22,6 +22,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import pickle
 import random
@@ -338,7 +339,13 @@ class Bench:
                     max_context_turns=self.sem_cfg.max_context_turns,
                     context_window_seconds=self.sem_cfg.context_window_seconds,
                     max_context_chars=self.sem_cfg.max_context_chars))
-            evidence = detector.analyze_stt_result(stt_result)
+            pending = detector.prepare(stt_result)
+            evidence = None
+            if os.environ.get("ECHOSENSE_BENCH_EARLY") == "1":
+                # The live early path (alert sent before Claude answers).
+                evidence = detector.try_early(pending, coord.high_whatever_claude_says)
+            if evidence is None:
+                evidence = detector.complete(pending)
             coord.submit_text(evidence)
             coord.force_finalize()
             coord.shutdown(finalize_active=True)
