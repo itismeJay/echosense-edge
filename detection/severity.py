@@ -664,9 +664,33 @@ _V5_SUMMARY = {
 _VOCATIVE_TOKENS = frozenset({"hoy", "hey", "oi", "oy hoy"})
 
 
+_SLUR_FILLERS = frozenset({
+    "hoy", "uy", "oy", "oi", "hey", "ha", "haha", "hehe", "ay", "lol", "pa",
+    "man", "gyud", "jud", "kaayo", "talaga", "so", "such", "a",
+})
+# Reasons that already count repetition: fusion skips its +1 for "3 times
+# in 10 minutes" on them, so a repeat raises the level only once.
+V5_REPEAT_REASONS = frozenset({
+    "v5_rule:repeated_3x_10min",
+    "v5_rule:directed_hostile_repeated",
+    "v5_rule:slur_repeated",
+})
+
+
+def _said_alone(term, transcript) -> bool:
+    """The phrase is a whole sentence by itself: "Bakla!", "Hoy, bayot!"."""
+
+    term_tokens = tuple(_tokens(term))
+    for sentence in _SENTENCE_SPLIT.split(str(transcript or "")):
+        tokens = tuple(t for t in _tokens(sentence) if t not in _SLUR_FILLERS)
+        if tokens and tokens == tuple(t for t in term_tokens if t not in _SLUR_FILLERS):
+            return True
+    return False
+
+
 def _v5_outcome(item, term, tokens, transcript, *, targeted_any, angry_tone,
                 laughter_present, repeat_count):
-    """(status, level, reason) for one A4 v5 term: alert / review / hold."""
+    """(status, level, reason) for one A4 v5 term: alert / hold."""
 
     rule = item.rule
     if rule == lexicon_v5.EXPRESSION_ONLY:
@@ -677,22 +701,39 @@ def _v5_outcome(item, term, tokens, transcript, *, targeted_any, angry_tone,
         if repeat_count >= lexicon_v5.REPEATED_RULE_COUNT:
             return "alert", item.level, "v5_rule:repeated_3x_10min"
         return "hold", LOW, "v5_hold:repeated_needs_3x"
+    context = _context_downgrade(tokens, [term])
     aimed = (
         has_direct_target_evidence(transcript, [term]) or targeted_any
         # Calling someone by it: "Hoy esmiringhoy!", "Hey fatso".
         or bool(set(tokens) & _VOCATIVE_TOKENS)
-    ) and _context_downgrade(tokens, [term]) is None
+    ) and context is None
+    repeated = (
+        repeat_count >= lexicon_v5.HOSTILE_REPEAT_COUNT
+        or len(_sequence_positions(tokens, tuple(_tokens(term)))) >= 2
+    )
+    if item.category == "lgbt_slur" and context is None:
+        # Slurs: MEDIUM said alone ("Bakla!"), HIGH aimed or repeated.
+        if aimed:
+            return "alert", HIGH, "v5_rule:slur_aimed"
+        if repeated:
+            return "alert", HIGH, "v5_rule:slur_repeated"
+        if _said_alone(term, transcript):
+            return "alert", MEDIUM, "v5_rule:slur_alone"
     if not aimed:
         return "hold", LOW, f"v5_hold:{rule}_not_aimed"
     if rule == lexicon_v5.DIRECTED:
         return "alert", item.level, "v5_rule:directed"
+    # directed_hostile, aimed: MEDIUM like any aimed insult; angry tone or a
+    # repeat raises it to HIGH (laughter = mocking, stays MEDIUM), as in the
+    # existing aimed-insult rule.
+    level = max_severity(item.level, MEDIUM)
     if angry_tone:
-        return "alert", item.level, "v5_rule:directed_hostile_angry_tone"
+        return "alert", HIGH, "v5_rule:directed_hostile_angry_tone"
+    if repeated:
+        return "alert", HIGH, "v5_rule:directed_hostile_repeated"
     if laughter_present:
-        return "alert", item.level, "v5_rule:directed_hostile_laughter"
-    if repeat_count >= lexicon_v5.HOSTILE_REPEAT_COUNT:
-        return "alert", item.level, "v5_rule:directed_hostile_repeated"
-    return "review", LOW, "v5_review:directed_hostile_no_hostility_cue"
+        return "alert", level, "v5_rule:directed_hostile_laughter"
+    return "alert", level, "v5_rule:directed_hostile_aimed"
 
 
 def calculate_severity(

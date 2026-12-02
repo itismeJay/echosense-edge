@@ -26,6 +26,7 @@ from detection.severity import (
     calculate_severity,
     is_descriptive_only,
     is_targeted,
+    V5_REPEAT_REASONS,
 )
 
 
@@ -211,7 +212,7 @@ def _semantic_evidence(judgement, *, banter, repeated, distress=False):
 
 def apply_semantic_rules(
     level, text_item, acoustic_evidence, categories, summary,
-    *, angry_tone=False, targeted=False, others=(),
+    *, angry_tone=False, targeted=False, others=(), repeat_counted=False,
 ):
     """Claude-judgement and repetition rules on top of the lexicon decision.
 
@@ -284,7 +285,8 @@ def apply_semantic_rules(
         if crying:
             supporting.append("yamnet_crying_after_insult")
         summary = f"{summary}; possible victim distress" if summary else DISTRESS_REASON
-    if text_item.pattern_repeated:
+    if text_item.pattern_repeated and not repeat_counted:
+        # Skipped when the A4 v5 rule already used the repeat (raise once).
         level = _bump(level)
         reasons.append(REPEATED_REASON)
         summary = (
@@ -388,6 +390,7 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
         angry_tone=vote.angry_tone,
         targeted=is_targeted(text_item.decision_terms, text_item.decision_text),
         others=others,
+        repeat_counted=bool(set(decision.reasons) & V5_REPEAT_REASONS),
     )
     if text_item.media_lower and level != LOW:
         level = LOW if level == MEDIUM else MEDIUM

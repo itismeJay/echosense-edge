@@ -221,7 +221,7 @@ class LexiconV5Tests(unittest.TestCase):
              "intelligence", "lgbt_slur", "profanity", "poverty", "self_harm",
              "disability"},
         )
-        self.assertEqual(heard("Amang ka?"), "LOW")
+        self.assertEqual(heard("Amang ka?"), "MEDIUM")
         self.assertIn("category:appearance", heard.last.supporting_evidence)
         self.assertIn("term_source:draft", heard.last.supporting_evidence)
 
@@ -241,16 +241,39 @@ class LexiconV5Tests(unittest.TestCase):
         self.assertIn("action_needed:self_harm", heard.last.supporting_evidence)
 
     def test_directed_needs_an_aimed_marker(self):
-        self.assertEqual(heard("Bakla! Bakla!"), None)
-        self.assertEqual(heard("Bakla ka!"), "HIGH")       # lgbt_slur, aimed
+        self.assertIsNone(heard("Anak sa kabit!"))        # not aimed: no alert
+        self.assertEqual(heard("Pinulot ka lang sa basurahan."), "MEDIUM")
+
+    def test_slurs_alone_medium_aimed_or_repeated_high(self):
+        for text in ("Bakla!", "Bayot!", "Faggot!"):
+            with self.subTest(text=text):
+                self.assertEqual(heard(text), "MEDIUM")
+        for text in ("Bakla ka!", "Hoy bayot!", "You faggot!", "Bakla! Bakla!"):
+            with self.subTest(text=text):
+                self.assertEqual(heard(text), "HIGH")
+        self.assertEqual(heard("Faggot!", times=2), "HIGH")
+        self.assertIsNone(heard("dili ka bayot"))
 
     def test_directed_hostile(self):
-        # Aimed, no hostility cue: LOW, needs review.
-        self.assertEqual(heard("Amang ka?"), "LOW")
-        self.assertIn("needs_review:true", heard.last.supporting_evidence)
-        # Aimed + laughter, or the same phrase twice in 10 minutes: mapped level.
+        # Aimed and calm: MEDIUM, like any aimed insult; no review flag.
+        self.assertEqual(heard("Amang ka?"), "MEDIUM")
+        self.assertNotIn("needs_review:true", heard.last.supporting_evidence)
+        # Laughter (mocking) stays MEDIUM; a repeat raises it to HIGH.
         self.assertEqual(heard("Amang ka?", laughter=True), "MEDIUM")
-        self.assertEqual(heard("Amang ka?", times=2), "MEDIUM")
+        self.assertEqual(heard("Amang ka?", times=2), "HIGH")
+
+    def test_repeat_raises_only_once(self):
+        # "repeated" rule met on the 3rd hearing: mapped level, no extra +1.
+        level = heard("Nobody asked you.", times=3)
+        self.assertNotIn("repeated", heard.last.reasons)
+        self.assertEqual(level, self.data.phrases["nobody asked you"].level)
+
+    def test_existing_behaviour_unchanged(self):
+        self.assertEqual(heard("Bogo ka gyud."), "MEDIUM")
+        self.assertEqual(heard("Patyon tika!"), "HIGH")
+        self.assertEqual(heard("Ka-bogo nimo uy!"), "MEDIUM")
+        everyday = [t for t in self.v5.everyday_sentences() if quiet_sent(t)[0]]
+        self.assertEqual(everyday, [])
 
     def test_repeated_needs_three_hearings(self):
         self.assertIsNone(heard("Nobody asked you."))
