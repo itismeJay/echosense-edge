@@ -102,8 +102,17 @@ def get_network_info():
         "wifi_local_url": (
             f"http://{ip_address}/" if connected else "http://10.42.0.1/"
         ),
-        "wifi_remote_scan_supported": False,
+        "wifi_remote_scan_supported": _remote_scan_supported(),
     }
+
+
+def _remote_scan_supported():
+    try:
+        from provisioning.wifi_setup.remote_commands import remote_scan_supported
+
+        return remote_scan_supported()
+    except Exception:
+        return False
 
 
 def print_network_banner(prefix="[NETWORK]"):
@@ -187,6 +196,22 @@ def process_transcription_result(result, detector, led, alert_sender=send_alert)
     return True
 
 
+def _start_startup_voice(runtime, stop_event):
+    """Say "EchoSense ready" / "offline" on a screenless Pi (audio/startup_voice.py)."""
+    from audio.startup_voice import StartupAnnouncer, backend_healthy, startup_voice_enabled
+    from config import API_URL, PLATFORM
+    from provisioning.activation import Speaker
+
+    if not startup_voice_enabled(PLATFORM):
+        return None
+    return StartupAnnouncer(
+        speak=Speaker(PLATFORM, os.environ.get("ECHOSENSE_SPEAK_COMMAND")),
+        backend_ok=lambda: backend_healthy(API_URL),
+        mic_open=lambda: bool(runtime.started),
+        stop_event=stop_event,
+    ).start()
+
+
 def main():
     from runtime import EdgeRuntime
     from sender.http_client import push_log_line
@@ -237,6 +262,7 @@ def main():
     # Dashboard Wi-Fi changes (simulated and reported as unsupported off the Pi).
     from provisioning.wifi_setup.remote_commands import start_wifi_command_poll
     start_wifi_command_poll(stop_event)
+    _start_startup_voice(runtime, stop_event)
 
     print("\n[MAIN] Starting one-source AFTER detection runtime...")
     print("[INIT] Press Ctrl+C to stop\n")

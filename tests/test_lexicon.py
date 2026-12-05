@@ -73,6 +73,34 @@ class LexiconDetectionTests(unittest.TestCase):
         self.assertGreaterEqual(caught / len(variants), 0.97)
 
 
+class Grade6SeverityTests(unittest.TestCase):
+    def test_slurs_and_baon_extortion_are_high(self):
+        for text in ("Bayot kaayo ka.", "Hoy bayot!", "Ka-lakin-on nimo!",
+                     "Babayeon ka!", "Negro ka!", "Hatagi ko sa imong baon.",
+                     "Ugma, magdala ka og kwarta."):
+            with self.subTest(text=text):
+                self.assertEqual(quiet_sent(text), (True, "HIGH"))
+
+    def test_friend_requests_are_medium(self):
+        for text in ("Pakopyaha ko sa imong assignment.", "Palita ko og snacks sa canteen.",
+                     "Ikaw mag-cleaners para nako.", "Ikaw mo-buhat sa akong project."):
+            with self.subTest(text=text):
+                self.assertEqual(quiet_sent(text), (True, "MEDIUM"))
+
+    def test_affix_forms_and_ta_ka(self):
+        for text in ("Kabogo nimo!", "Ka-bogo nimo!", "Pagkabogo gyud nimo.",
+                     "Pagka-bogo gyud nimo.", "Ikaw ang pinaka-tambok sa klase.",
+                     "Hungoga nimo uy!", "Kangil-ad nimo!"):
+            with self.subTest(text=text):
+                self.assertEqual(quiet_sent(text), (True, "MEDIUM"))
+        for text in ("Sumbagon ta ka!", "Tamparon ta ka unya.", "Gusto ka mabunalan?"):
+            with self.subTest(text=text):
+                self.assertEqual(quiet_sent(text), (True, "HIGH"))
+
+    def test_negated_slur_does_not_alert(self):
+        self.assertFalse(quiet_sent("dili ka bayot")[0])
+
+
 class LexiconFalseAlarmTests(unittest.TestCase):
     def test_everyday_sentences_never_alert(self):
         alarms = [
@@ -123,6 +151,148 @@ class LexiconFalseAlarmTests(unittest.TestCase):
         for text in ("dili ka bogo", "dili man ka bogo uy", "dili ka buang"):
             with self.subTest(text=text):
                 self.assertFalse(quiet_sent(text)[0])
+
+
+def heard(text, times=1, laughter=False):
+    """Level of the last hearing on one detector if sent, else None."""
+
+    from datetime import datetime, timezone
+
+    from detection.fusion import fuse_event_evidence
+    from detection.text_detector import TextDetector
+
+    detector = TextDetector()
+    when = datetime(2026, 11, 25, tzinfo=timezone.utc)
+    level = None
+    with contextlib.redirect_stdout(io.StringIO()):
+        for i in range(times):
+            evidence = detector.analyze_transcript(
+                text + (" haha" if laughter else ""),
+                observed_at=when, observed_monotonic=float(i * 60),
+            )
+            level = None
+            if evidence.qualifies_to_open:
+                decision = fuse_event_evidence((evidence,), (), duration_seconds=1.0)
+                level = decision.level if decision.deliver else None
+                last = decision
+    heard.last = last if level else None
+    return level
+
+
+class LexiconV5Tests(unittest.TestCase):
+    """A4 v5 phrases (lexicon/v5): merge, severity map and trigger rules."""
+
+    @classmethod
+    def setUpClass(cls):
+        import model.blacklist  # noqa: F401  (registers the existing lists)
+        from detection import lexicon_v5
+
+        cls.v5 = lexicon_v5
+        cls.data = lexicon_v5.V5
+
+    def test_merge_counts(self):
+        self.assertEqual(self.data.raw_count, 1333)
+        self.assertGreaterEqual(self.data.exact_duplicates, 28)
+        self.assertGreater(len(self.v5.active_phrases()), 1000)
+
+    def test_every_safe_sentence_never_alerts(self):
+        self.assertEqual(len(self.data.safe_sentences), 63)
+        alarms = [text for text, _word, _lang in self.data.safe_sentences if quiet_sent(text)[0]]
+        self.assertEqual(alarms, [])
+
+    def test_patterns_compile_and_never_match_safe_or_everyday(self):
+        never = [self.v5.fold(t) for t in self.v5.everyday_sentences()]
+        for pattern in self.data.patterns:
+            with self.subTest(pattern=pattern.id):
+                self.assertEqual([t for t in never if pattern.regex.search(t)], [])
+        # Rejected: they match "imong mama nagtawag nimo" / a sentence about the word.
+        self.assertEqual(
+            set(self.data.rejected_patterns), {"imong_mama_any", "esmiringhoy"},
+        )
+        self.assertEqual(len(self.data.patterns), 20)
+
+    def test_categories_and_draft_source_are_kept(self):
+        phrase = self.data.phrases["amang ka"]
+        self.assertEqual((phrase.category, phrase.source, phrase.lang),
+                         ("appearance", "draft", "ceb"))
+        self.assertEqual(
+            {p.category for p in self.data.phrases.values()} - {"mixed"},
+            {"family", "appearance", "hygiene", "threat", "exclusion",
+             "intelligence", "lgbt_slur", "profanity", "poverty", "self_harm",
+             "disability"},
+        )
+        self.assertEqual(heard("Amang ka?"), "MEDIUM")
+        self.assertIn("category:appearance", heard.last.supporting_evidence)
+        self.assertIn("term_source:draft", heard.last.supporting_evidence)
+
+    def test_severity_map(self):
+        level = self.v5.level_for
+        self.assertEqual(level(1, "exclusion", "x"), "LOW")
+        self.assertEqual(level(2, "appearance", "x"), "MEDIUM")
+        self.assertEqual(level(3, "profanity", "x"), "MEDIUM")
+        self.assertEqual(level(3, "lgbt_slur", "x"), "HIGH")
+        self.assertEqual(level(3, "family", "yawa imong papa"), "HIGH")
+        self.assertEqual(level(3, "family", "imong papa hubog"), "MEDIUM")
+        self.assertEqual(level(4, "threat", "x"), "HIGH")
+        self.assertEqual(level(5, "self_harm", "x"), "HIGH")
+
+    def test_self_harm_is_high_with_action_needed(self):
+        self.assertEqual(heard("Magpakamatay ka na lang."), "HIGH")
+        self.assertIn("action_needed:self_harm", heard.last.supporting_evidence)
+
+    def test_directed_needs_an_aimed_marker(self):
+        self.assertIsNone(heard("Anak sa kabit!"))        # not aimed: no alert
+        self.assertEqual(heard("Pinulot ka lang sa basurahan."), "MEDIUM")
+
+    def test_slurs_alone_medium_aimed_or_repeated_high(self):
+        for text in ("Bakla!", "Bayot!", "Faggot!"):
+            with self.subTest(text=text):
+                self.assertEqual(heard(text), "MEDIUM")
+        for text in ("Bakla ka!", "Hoy bayot!", "You faggot!", "Bakla! Bakla!"):
+            with self.subTest(text=text):
+                self.assertEqual(heard(text), "HIGH")
+        self.assertEqual(heard("Faggot!", times=2), "HIGH")
+        self.assertIsNone(heard("dili ka bayot"))
+
+    def test_directed_hostile(self):
+        # Aimed and calm: MEDIUM, like any aimed insult; no review flag.
+        self.assertEqual(heard("Amang ka?"), "MEDIUM")
+        self.assertNotIn("needs_review:true", heard.last.supporting_evidence)
+        # Laughter (mocking) stays MEDIUM; a repeat raises it to HIGH.
+        self.assertEqual(heard("Amang ka?", laughter=True), "MEDIUM")
+        self.assertEqual(heard("Amang ka?", times=2), "HIGH")
+
+    def test_repeat_raises_only_once(self):
+        # "repeated" rule met on the 3rd hearing: mapped level, no extra +1.
+        level = heard("Nobody asked you.", times=3)
+        self.assertNotIn("repeated", heard.last.reasons)
+        self.assertEqual(level, self.data.phrases["nobody asked you"].level)
+
+    def test_existing_behaviour_unchanged(self):
+        self.assertEqual(heard("Bogo ka gyud."), "MEDIUM")
+        self.assertEqual(heard("Patyon tika!"), "HIGH")
+        self.assertEqual(heard("Ka-bogo nimo uy!"), "MEDIUM")
+        everyday = [t for t in self.v5.everyday_sentences() if quiet_sent(t)[0]]
+        self.assertEqual(everyday, [])
+
+    def test_repeated_needs_three_hearings(self):
+        self.assertIsNone(heard("Nobody asked you."))
+        self.assertIsNone(heard("Nobody asked you.", times=2))
+        self.assertIsNotNone(heard("Nobody asked you.", times=3))
+
+    def test_expression_only_never_alerts_alone(self):
+        for text in ("Kumusta imong mama?", "Your mom is here.", "Imong mama!"):
+            with self.subTest(text=text):
+                self.assertFalse(quiet_sent(text)[0])
+        # With an insult it does: v5 pattern imong_mama_insult.
+        self.assertTrue(quiet_sent("Imong mama kay bogo")[0])
+
+    def test_asr_spelling_variants_are_aliases(self):
+        from detection.soundalike import MISHEARINGS
+
+        self.assertEqual(MISHEARINGS["esmeringgoy"], "esmiringhoy")
+        self.assertEqual(MISHEARINGS["sumbagon tka"], "sumbagon tika")
+        self.assertEqual(heard("Esmeringgoy ka!"), "HIGH")
 
 
 if __name__ == "__main__":

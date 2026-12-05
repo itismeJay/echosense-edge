@@ -1,0 +1,34 @@
+[Unit]
+Description=EchoSense edge (EMEET mic + detection)
+Wants=network-online.target avahi-daemon.service
+After=network-online.target avahi-daemon.service sound.target
+# Same mic as the legacy unit: never run both.
+Conflicts=echosense.service
+
+[Service]
+Type=simple
+User=echosense
+Group=echosense
+SupplementaryGroups=audio netdev
+# /home/echosense/echosense-edge is the default; setup_pi.sh rewrites it.
+WorkingDirectory=/home/echosense/echosense-edge
+# config.py loads edge.env itself (it parses quotes and comments safely).
+Environment=ECHOSENSE_ENV_FILE=/home/echosense/echosense-edge/edge.env
+# = edge-local.sh --mic emeet (systemd values win over edge.env).
+Environment=ECHOSENSE_PREFERRED_MICROPHONE=EMEET
+Environment=ECHOSENSE_STARTUP_VOICE=true
+Environment=PYTHONUNBUFFERED=1
+# ACT LED permissions (optional; "-" ignores failure, "+" runs as root).
+ExecStartPre=-+/bin/sh -c 'chgrp gpio /sys/class/leds/ACT/brightness /sys/class/leds/ACT/trigger && chmod g+w /sys/class/leds/ACT/brightness /sys/class/leds/ACT/trigger'
+ExecStart=/home/echosense/echosense-edge/echosense-env/bin/python3 main.py
+Restart=always
+RestartSec=5
+# RealtimeSTT child processes can linger after SIGTERM; kill the whole group.
+KillMode=control-group
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=echosense-edge
+
+[Install]
+WantedBy=multi-user.target

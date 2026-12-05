@@ -25,6 +25,40 @@ Dictionary `match_type` continues to mean word/phrase shape. Separate internal
 provenance records whether evidence was original ASR text, a trusted spelling
 alias, an explicit curated mishearing, or a fuzzy/unsupported correction.
 
+## How it was said (detection/context_adjust.py)
+
+After the word rules, an alert a word already opened can move one level:
+
+- Loudness (A6, `ECHOSENSE_LOUDNESS_SEVERITY`): speech clearly above the room
+  noise floor and louder than usual speech raises an insult one level ("said
+  loudly"); speech barely above the floor and much softer than usual lowers it
+  one level, never below LOW ("said softly"). Normal voice: no change.
+- Playful vs real (A5, `ECHOSENSE_PLAYFUL_DISTRESS`): only Claude's banter label
+  lowers (existing rule). Laughter alone never lowers (aimed insult + laughter
+  stays MEDIUM, "mocking with laughter"); it adds "laughter heard — check if
+  game or mocking".
+  The victim saying stop/ayaw/tama na/hunong/undang/tigil na/stop it, crying,
+  or another aimed insult in the same incident raises one level. Distress
+  wins over playful.
+- Loudness and playful/distress together move an alert at most one level from
+  its word-based level; the existing distress bump counts as that level.
+
+Threats, self-harm and extortion stay HIGH; slurs keep their own rules;
+uncertain/review matches and phrases held as not aimed are not changed.
+
+## Action needed (detection/action_needed.py)
+
+A finalized alert gets `action_needed` with a short reason when it holds
+threat, self-harm or extortion words ("threat", "self-harm", "extortion"), a
+HIGH slur ("slur aimed or repeated"), or it is the 2nd+ HIGH alert from this
+box within `ECHOSENSE_ACTION_REPEAT_WINDOW_MIN` minutes ("repeated HIGH x3 in
+10 min"). It never changes whether an alert is sent or its level, and
+needs_review alerts never get it. It travels as `action_needed:true` and
+`action_needed_reason:<reason>` in `severity_evidence.supporting_evidence`;
+top-level `action_needed` (bool) and `action_needed_reason` (string <= 200)
+are sent only with `ECHOSENSE_ALERT_ACTION_NEEDED_FIELD=true`, once the
+backend accepts them.
+
 ## Compatibility
 
 The edge uses `LOW`, `MEDIUM`, and `HIGH` internally. The current production API

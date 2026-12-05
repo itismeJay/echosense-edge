@@ -11,12 +11,16 @@ from detection.lexicon import (
     CONTEXT as LEX_CONTEXT,
     INSULT as LEX_INSULT,
     LEXICON,
+    REQUEST as LEX_REQUEST,
     SELF_HARM as LEX_SELF_HARM,
+    SEVERE as LEX_SEVERE,
     SWEAR as LEX_SWEAR,
     THREAT as LEX_THREAT,
 )
+from detection import lexicon_v5
+from detection import severity as _severity
 from detection import school_policy
-from detection.soundalike import correct_transcript
+from detection.soundalike import add_mishearings as _add_mishearings, correct_transcript
 from detection.text_context import apply_harmless_context_rules
 from detection.transcript_quality import phrase_ends_segment, phrase_matches
 from config import SOUNDALIKE_MATCH
@@ -192,6 +196,10 @@ HARD_TRIGGERS = {
     # ── Tagalog/English additions from the classroom train split ──
     "lagot ka", "lagot ka sa akin", "lagot ka sa'kin", "lagot ka sa kin",
     "bubugbugin kita", "bubugbugin ka", "bugbugin kita",
+    "susuntukin kita", "susuntukin ka", "sasapakin kita",
+    "suntukin kita", "suntukin ka", "sapakin kita", "sapakin ka",
+    "watch out after school", "watch out after class",
+    "bugbugon tika", "bugbugon taka", "bugbugon ka nako", "bugbogon tika",
     "ayaw mong masaktan", "gusto mong masaktan", "gusto mo bang masaktan",
     "gusto mong masuntok", "gusto mo bang masuntok",
     "gusto mong masampal", "gusto mo bang masampal",
@@ -686,9 +694,31 @@ _CORE_CURATED = frozenset(
     term for term in _CURATED_TERMS
     if len(term.split()) == 1 or term.split()[-1] in ("ka", "tika", "taka")
 )
-HARD_TRIGGERS |= LEXICON.texts(LEX_INSULT, LEX_THREAT, LEX_SELF_HARM, LEX_SWEAR)
+HARD_TRIGGERS |= LEXICON.texts(
+    LEX_INSULT, LEX_THREAT, LEX_SELF_HARM, LEX_SWEAR, LEX_SEVERE, LEX_REQUEST,
+)
 SOFT_TRIGGERS |= LEXICON.texts(LEX_CONTEXT)
 END_ONLY_TERMS = LEXICON.end_only
+
+# A4 v5 sentences (lexicon/v5, detection/lexicon_v5.py). Phrases the lists
+# above already hold keep their existing rules; the rest carry their v5
+# trigger rule, applied in detection/severity.py and detection/fusion.py.
+lexicon_v5.register_legacy(
+    HARD_TRIGGERS | SOFT_TRIGGERS | _severity.HIGH_SEVERITY_TERMS
+    | _severity.MEDIUM_SEVERITY_TERMS | _severity.LOW_SEVERITY_TERMS
+    | _severity.MEDIUM_FLOOR_TERMS | _severity.DESCRIPTIVE_TERMS
+    | _severity.SOCIAL_EXCLUSION_TERMS
+)
+_V5_ACTIVE = lexicon_v5.active_phrases()
+_add_mishearings(lexicon_v5.asr_mishearings())
+HARD_TRIGGERS |= {
+    text for text, phrase in _V5_ACTIVE.items()
+    if phrase.rule != lexicon_v5.EXPRESSION_ONLY
+}
+SOFT_TRIGGERS |= {
+    text for text, phrase in _V5_ACTIVE.items()
+    if phrase.rule == lexicon_v5.EXPRESSION_ONLY
+}
 
 # ─────────────────────────────────────────────────────────────
 # COMBINED SET
@@ -985,7 +1015,10 @@ _CORRECTION_CACHE = {}
 def _correction_terms_for(backend_terms):
     cached = _CORRECTION_CACHE.get(backend_terms)
     if cached is None:
-        terms = tuple(sorted(ALL_BLACKLIST | set(backend_terms)))
+        # A4 v5 draft sentences match only as written (plus their listed ASR
+        # spellings): sound-alike guesses toward them ("sipa" -> "sipa a")
+        # would invent alerts.
+        terms = tuple(sorted((ALL_BLACKLIST - _V5_ACTIVE.keys()) | set(backend_terms)))
         # Single words that may match with one differing sound: hard insults
         # only. Descriptive words ("short", "ugly") must match exactly.
         fuzzy = frozenset(
@@ -995,15 +1028,29 @@ def _correction_terms_for(backend_terms):
         # Lexicon pattern variants match exactly (spelling folded), never
         # "close enough": hundreds of fuzzy targets would invent insults.
         # Curated core forms ("patyon tika") keep sound-alike matching.
-        exact_only = LEXICON.generated - _CORE_CURATED
+        exact_only = (LEXICON.generated | frozenset(_V5_ACTIVE)) - _CORE_CURATED
         cached = (terms, fuzzy - exact_only, exact_only)
         _CORRECTION_CACHE.clear()
         _CORRECTION_CACHE[backend_terms] = cached
     return cached
 
 
-def correct_for_matching(transcript: str):
-    """Mishearing/sound-alike correction used before every match."""
+# Languages the transcriber may report for English speech.
+_ENGLISH_CODES = frozenset({"en", "eng", "english"})
+
+
+def is_english(language) -> bool:
+    """True when the transcriber detected English."""
+
+    return str(language or "").strip().lower() in _ENGLISH_CODES
+
+
+def correct_for_matching(transcript: str, language=None):
+    """Mishearing/sound-alike correction used before every match.
+
+    English transcripts get word-for-word spelling variants only: no Bisaya
+    sound-alike guesses ("cut to" is never "kuto").
+    """
 
     terms, fuzzy, exact_only = _correction_terms()
     return correct_transcript(
@@ -1013,6 +1060,7 @@ def correct_for_matching(transcript: str):
         exact_terms=exact_only,
         soundalike=SOUNDALIKE_ENABLED,
         mishearings=MISHEARINGS_ENABLED,
+        variants_only=is_english(language),
     )
 
 
@@ -1037,9 +1085,9 @@ def drop_turned_off_terms(hits, transcript: str):
     return kept, dropped
 
 
-def check_transcript(transcript: str) -> dict:
+def check_transcript(transcript: str, language=None) -> dict:
     original_transcript = transcript
-    correction = correct_for_matching(transcript)
+    correction = correct_for_matching(transcript, language)
     if correction.corrections:
         # Match, judge context and severity on the corrected words. The
         # caller keeps the original transcript as the evidence of record.
@@ -1053,7 +1101,23 @@ def check_transcript(transcript: str) -> dict:
     # Match the original source so a phrase cannot be assembled across a strong
     # punctuation boundary that disappeared from normalized display text.
     hard_hits = _find_hits(HARD_TRIGGERS, transcript)
+    if transcript != original_transcript:
+        # A4 v5 sentences count as written too, even when a sound-alike
+        # rewrite changed a word ("You're so gay" must not need "so ugly").
+        original_hits = [
+            term for term in _find_hits(_V5_ACTIVE.keys(), original_transcript)
+            if term in HARD_TRIGGERS and term not in hard_hits
+        ]
+        # Negation/quoting is judged on the words as said ("dili ka tonto").
+        kept = apply_harmless_context_rules(
+            clean_text(original_transcript), original_hits,
+        ).accepted_terms
+        hard_hits.extend(term for term in original_hits if term in kept)
     soft_hits = _find_hits(SOFT_TRIGGERS, transcript)
+    # A4 v5 regex patterns (vetted against safe/everyday sentences at load).
+    for span in lexicon_v5.match_patterns(transcript):
+        if span not in hard_hits and span not in soft_hits:
+            hard_hits.append(span)
     laughing = _find_hits(LAUGHTER_MARKERS, transcript)
 
     # Backend dictionary entries participate in detection without bypassing the

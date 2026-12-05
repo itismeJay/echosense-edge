@@ -198,7 +198,7 @@ class SemanticUpgradeTests(unittest.TestCase):
             enabled=True,
         ))
         unseen = detector.analyze_transcript(
-            "Nobody asked you to sit with us.", language="en"
+            "We are not saving a seat for you today.", language="en"
         )
         baseline_positive = detector.analyze_transcript(
             "bobo ka", language="fil"

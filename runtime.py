@@ -7,6 +7,7 @@ import threading
 from audio.led_indicator import LEDIndicator
 from audio.shared_source import PyAudioSharedSource
 from config import (
+    SEND_HIGH_BEFORE_SEMANTIC,
     ACOUSTIC_DEGRADED_MODE,
     API_URL,
     DASHBOARD_TEST_EXPECTED_BACKEND_ORIGIN,
@@ -29,6 +30,7 @@ from detection.acoustic_detector import (
 )
 from detection.coordinator import CoordinatorAudioWorker, EventCoordinator
 from detection.latency import LATENCY
+from detection.llm_semantic import SemanticGate
 from detection.semantic import SemanticAnalyzer
 from detection.text_detector import TextDetector, TextDetectorWorker
 from model.school_config import start_school_config_sync
@@ -156,8 +158,12 @@ class EdgeRuntime:
             pre_trigger_buffer=self.source.pre_trigger,
             finalizer=self._finalize,
         )
+        # Claude banter/bullying classifier (ECHOSENSE_SEMANTIC_MODE, default
+        # all). Without ANTHROPIC_API_KEY it logs once and stays lexicon-only.
+        self.semantic_gate = SemanticGate.from_environment()
         text_detector = TextDetector(
             history_size=self.config.evidence_history_size,
+            semantic_gate=self.semantic_gate,
             semantic_analyzer=SemanticAnalyzer(
                 classifier=self.semantic_classifier,
                 enabled=SEMANTIC_RUNTIME.enabled,
@@ -197,6 +203,11 @@ class EdgeRuntime:
                 text_detector,
                 consume_transcription_result,
                 self.coordinator.submit_text,
+                early_check=(
+                    self.coordinator.high_whatever_claude_says
+                    if SEND_HIGH_BEFORE_SEMANTIC else None
+                ),
+                arrival_consumer=self.coordinator.note_text_arrival,
             ),
         ]
         for worker in self.workers:
@@ -240,6 +251,9 @@ class EdgeRuntime:
         for worker in reversed(self.workers):
             safely(type(worker).__name__, worker.stop)
         safely("realtimestt", stop_recorder)
+        gate = getattr(self, "semantic_gate", None)
+        if gate is not None:
+            safely("semantic_llm", gate.shutdown)
         if self.coordinator is not None:
             safely(
                 "coordinator",

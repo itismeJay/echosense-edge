@@ -13,6 +13,7 @@ from uuid import uuid4
 from audio.shared_source import AudioFrame, RollingAudioBuffer
 from audio.waveform import get_waveform_snapshot_float32
 from config import DetectionRuntimeConfig
+from detection import action_needed
 from detection.evidence import AcousticEvidence, FinalizedIncident, TextEvidence
 from detection.fusion import (
     fuse_event_evidence,
@@ -38,6 +39,9 @@ class ActiveIncident:
     evidence_overflow_count: int = 0
     non_qualifying_text_count: int = 0
     last_audio_sequence: int | None = None
+    # Threat fast lane: close at the deadline without waiting for pending
+    # utterances (their Claude calls) that arrived earlier.
+    urgent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +95,15 @@ class EventCoordinator:
         self._duplicate_count = 0
         self._acoustic_only_burst = False
         self._closed = False
+        # Arrival times of utterances whose evidence is still being built
+        # (waiting for Claude). An incident whose window they arrived in
+        # stays open until they are submitted (capped by the hard maximum).
+        self._pending_arrivals = []
+        # Recent reaction utterances ("tama na", "stop", crying) that open
+        # nothing; fusion reads them as the victim's reaction in an incident.
+        self._recent_reactions = deque(maxlen=self.config.evidence_history_size)
+        # A8: HIGH alerts from this box, for "repeated HIGH" action_needed.
+        self._action_tracker = action_needed.RepeatedHighTracker()
 
     @property
     def active_incident(self):
@@ -144,6 +157,37 @@ class EventCoordinator:
         if SEVERITY_ORDER[severity] > SEVERITY_ORDER[last.severity]:
             return None
         return last
+
+    def high_whatever_claude_says(self, variants):
+        """True when the evidence is delivered as HIGH under every variant.
+
+        ``variants`` is one text evidence with each answer Claude could give
+        (TextDetector.early_variants). Fused like the incident it would join
+        (or open), with the acoustic windows it would link to. HIGH is the
+        top level, so a later answer could not change the alert.
+        """
+
+        window = self.config.corroboration_window_seconds
+        with self._lock:
+            active = self._active
+            texts = tuple(active.text_evidence) if active is not None else ()
+            acoustic = tuple(self._recent_acoustic)
+            if active is not None:
+                acoustic = tuple({
+                    self._acoustic_identity(item): item
+                    for item in tuple(active.acoustic_evidence) + acoustic
+                }.values())
+        for variant in variants:
+            items = texts + (variant,)
+            fusion = fuse_event_evidence(
+                items,
+                tuple(linked_acoustic(items, acoustic, window)),
+                duration_seconds=0.0,
+                config=self.config,
+            )
+            if not fusion.deliver or fusion.level != "HIGH":
+                return False
+        return bool(variants)
 
     def _new_active(self, trigger_type, wall_time, mono_time):
         event_id = self._event_id_factory()
@@ -347,6 +391,7 @@ class EventCoordinator:
             # Threat-like and self-harm phrases are sent without waiting for
             # the incident window to close.
             active.close_deadline = min(active.close_deadline, evidence_time)
+            active.urgent = True
             print(
                 f"[INCIDENT] urgent_term=true event={active.event_id} "
                 "finalize=immediate"
@@ -375,9 +420,44 @@ class EventCoordinator:
             self._acoustic_identity,
         )
 
+    def note_text_arrival(self, observed_monotonic, reaction=None):
+        """An utterance arrived; its evidence follows once Claude answers.
+
+        The incident window counts from arrival, not from Claude's answer:
+        an incident does not close before the evidence of an utterance that
+        arrived inside its window is submitted (``submit_text`` with the same
+        ``observed_monotonic``), capped by the hard maximum. ``reaction``: the
+        utterance's lexicon-only evidence when it is a victim reaction that
+        opens nothing, recorded at once without waiting for Claude.
+        """
+
+        with self._lock:
+            self._pending_arrivals.append(float(observed_monotonic))
+            if reaction is not None:
+                self._remember_reaction(reaction)
+
+    def _remember_reaction(self, evidence):
+        if evidence.qualifies_to_open or not getattr(evidence, "victim_reaction", False):
+            return
+        if any(
+            item.observed_monotonic == evidence.observed_monotonic
+            for item in self._recent_reactions
+        ):
+            return
+        self._recent_reactions.append(evidence)
+
+    def _resolve_arrival(self, observed_monotonic):
+        try:
+            self._pending_arrivals.remove(float(observed_monotonic))
+        except ValueError:
+            pass
+
     def submit_text(self, evidence: TextEvidence):
         if not isinstance(evidence, TextEvidence):
             raise TypeError("submit_text requires TextEvidence")
+        with self._lock:
+            self._resolve_arrival(evidence.observed_monotonic)
+            self._remember_reaction(evidence)
         return self._submit(
             evidence,
             "KEYWORD",
@@ -412,17 +492,44 @@ class EventCoordinator:
         active = self._active
         if active is None or now < min(active.close_deadline, active.hard_deadline):
             return []
+        if (
+            not active.urgent
+            and now < active.hard_deadline
+            and self._waiting_for_arrival(active, now)
+        ):
+            return []
         deadline = min(active.close_deadline, active.hard_deadline)
-        finalized = self._finalize_locked(deadline)
+        # Closing after the window (Claude was slow): a reaction said until
+        # now still counts.
+        finalized = self._finalize_locked(
+            deadline, reactions_until=min(max(now, deadline), active.hard_deadline),
+        )
         return [finalized] if finalized is not None else []
 
-    def _finalize_locked(self, final_monotonic):
+    def _waiting_for_arrival(self, active, now):
+        # Stale entries (evidence never submitted) cannot hold anything open.
+        horizon = now - 2 * self.config.max_event_seconds
+        self._pending_arrivals = [t for t in self._pending_arrivals if t >= horizon]
+        return any(t <= active.close_deadline for t in self._pending_arrivals)
+
+    def _reactions_for(self, active, final_monotonic):
+        own = {item.observed_monotonic for item in active.text_evidence}
+        return tuple(
+            item for item in self._recent_reactions
+            if active.trigger_monotonic <= item.observed_monotonic <= final_monotonic
+            and item.observed_monotonic not in own
+        )
+
+    def _finalize_locked(self, final_monotonic, *, reactions_until=None):
         active = self._active
         if active is None:
             raise RuntimeError("there is no active incident")
         duration = max(0.0, final_monotonic - active.trigger_monotonic)
+        reactions = self._reactions_for(
+            active, final_monotonic if reactions_until is None else reactions_until,
+        )
         fusion = fuse_event_evidence(
-            tuple(active.text_evidence),
+            tuple(active.text_evidence) + reactions,
             tuple(active.acoustic_evidence),
             duration_seconds=duration,
             config=self.config,
@@ -437,6 +544,19 @@ class EventCoordinator:
                 f"reasons={','.join(fusion.reasons)}"
             )
             return None
+        action_reasons = action_needed.decide(
+            fusion.level, fusion.term_categories, fusion.supporting_evidence,
+            self._action_tracker, final_monotonic,
+        )
+        # Markers first so an over-long evidence list never summarizes them away.
+        supporting_evidence = tuple(dict.fromkeys(
+            action_needed.evidence(action_reasons) + tuple(fusion.supporting_evidence)
+        ))
+        if action_reasons:
+            print(
+                f"[ACTION_NEEDED] event={active.event_id} severity={fusion.level} "
+                f"reason=\"{', '.join(action_reasons)}\""
+            )
         pcm = active.audio_context.snapshot()
         waveform = (
             tuple(get_waveform_snapshot_float32(
@@ -459,7 +579,7 @@ class EventCoordinator:
             severity=fusion.level,
             severity_reasons=fusion.reasons,
             term_categories=fusion.term_categories,
-            supporting_evidence=fusion.supporting_evidence,
+            supporting_evidence=supporting_evidence,
             confidence=fusion.confidence,
             waveform_snapshot=waveform,
             summary=fusion.summary,

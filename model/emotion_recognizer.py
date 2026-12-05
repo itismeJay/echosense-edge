@@ -7,8 +7,13 @@ The ONNX file comes from tools/export_emotion2vec.py.
 
 ``ToneAnalyzer.start(samples)`` returns a future of a dict:
     emotion: {label, score, scores{label: p}, ms, status}
-    yamnet:  {shout_score, shout_label, laughter_score, laughter_label}
-    rms:     {utterance_rms, baseline_rms, ratio, baseline_count}
+    yamnet:  {shout_score, shout_label, laughter_score, laughter_label, crying_score}
+    rms:     {utterance_rms, baseline_rms, ratio, baseline_count,
+              floor_rms, snr_db, floor_count}
+
+``snr_db`` is the utterance's speech loudness above the room noise floor
+(RoomFloor: rolling median of each clip's quiet frames), used for severity
+by loudness (detection/tone_vote.loudness, A6).
 
 Log lines: ``[EMOTION] label=angry score=0.82 ms=140``. Audio is never logged.
 """
@@ -44,6 +49,7 @@ MAX_SECONDS = 8.0
 
 SHOUT_CLASSES = ("Shout", "Yell", "Screaming", "Children shouting", "Battle cry")
 LAUGHTER_CLASSES = ("Laughter", "Giggle", "Chuckle, chortle", "Snicker", "Belly laugh")
+CRYING_CLASSES = ("Crying, sobbing", "Baby cry, infant cry", "Whimper")
 
 
 def _flag(env, name, default):
@@ -121,6 +127,50 @@ class SpeechBaseline:
         return baseline, float(rms) / baseline, count
 
 
+# Below about -80 dBFS a clip is digital silence, not a room.
+ROOM_FLOOR_MIN_RMS = 1e-4
+
+
+def quiet_rms(samples):
+    """Background level of one clip: 10th percentile of 30 ms frame RMS."""
+
+    return float(np.percentile(frame_rms(samples), 10))
+
+
+class RoomFloor:
+    """Rolling median of recent clips' quiet-frame RMS: the room noise floor.
+
+    Each utterance clip carries pauses and pre-roll, so its quietest frames
+    measure the room, not the voice. ``observe`` returns the floor before the
+    clip is added (None until ``min_count`` clips were seen).
+    """
+
+    def __init__(self, size=30, min_count=5):
+        self._values = deque(maxlen=max(1, int(size)))
+        self.min_count = int(min_count)
+        self._lock = threading.Lock()
+
+    def observe(self, quiet):
+        """Return (floor or None, count), then add ``quiet``."""
+
+        with self._lock:
+            count = len(self._values)
+            floor = float(np.median(self._values)) if count else None
+            if quiet > 0 and math.isfinite(quiet):
+                self._values.append(max(float(quiet), ROOM_FLOOR_MIN_RMS))
+        if floor is None or count < self.min_count:
+            return None, count
+        return floor, count
+
+
+def snr_db(speech, floor):
+    """Speech loudness above the floor in dB, or None."""
+
+    if not floor or floor <= 0 or not speech or speech <= 0:
+        return None
+    return 20.0 * math.log10(float(speech) / float(floor))
+
+
 class EmotionRecognizer:
     """emotion2vec_plus_base through onnxruntime; lazy-loaded, never raises."""
 
@@ -194,11 +244,13 @@ def yamnet_class_maxima(samples, interpreter, class_names, runner=None):
     index = {name: i for i, name in enumerate(class_names)}
     shout_ids = [(name, index[name]) for name in SHOUT_CLASSES if name in index]
     laugh_ids = [(name, index[name]) for name in LAUGHTER_CLASSES if name in index]
+    cry_ids = [index[name] for name in CRYING_CLASSES if name in index]
     samples = np.asarray(samples, dtype=np.float32)
     if samples.size < YAMNET_INPUT_SIZE:
         samples = np.pad(samples, (0, YAMNET_INPUT_SIZE - samples.size))
     hop = YAMNET_INPUT_SIZE // 2
-    best = {"shout_score": 0.0, "shout_label": None, "laughter_score": 0.0, "laughter_label": None}
+    best = {"shout_score": 0.0, "shout_label": None, "laughter_score": 0.0,
+            "laughter_label": None, "crying_score": 0.0}
     for start in range(0, samples.size - YAMNET_INPUT_SIZE + 1, hop):
         window = np.ascontiguousarray(samples[start:start + YAMNET_INPUT_SIZE])
         _top, _score, scores = runner(interpreter, window, class_names)
@@ -208,15 +260,19 @@ def yamnet_class_maxima(samples, interpreter, class_names, runner=None):
         for name, i in laugh_ids:
             if float(scores[i]) > best["laughter_score"]:
                 best["laughter_score"], best["laughter_label"] = float(scores[i]), name
+        for i in cry_ids:
+            best["crying_score"] = max(best["crying_score"], float(scores[i]))
     best["shout_score"] = round(best["shout_score"], 4)
     best["laughter_score"] = round(best["laughter_score"], 4)
+    best["crying_score"] = round(best["crying_score"], 4)
     return best
 
 
 class ToneAnalyzer:
     """Emotion + YAMNet shout/laughter + speech-RMS ratio for one utterance."""
 
-    def __init__(self, recognizer=None, *, yamnet=None, baseline=None, enabled=None):
+    def __init__(self, recognizer=None, *, yamnet=None, baseline=None, enabled=None,
+                 room_floor=None):
         env = os.environ
         self.enabled = _flag(env, "ECHOSENSE_EMOTION_ENABLED", True) if enabled is None else enabled
         self.recognizer = recognizer or EmotionRecognizer()
@@ -226,6 +282,10 @@ class ToneAnalyzer:
         self._yamnet_loaded = yamnet is not None
         self.baseline = baseline or SpeechBaseline(
             size=int(env.get("ECHOSENSE_TONE_BASELINE_UTTERANCES") or 30),
+        )
+        self.room_floor = room_floor or RoomFloor(
+            size=int(env.get("ECHOSENSE_ROOM_FLOOR_UTTERANCES") or 30),
+            min_count=int(env.get("ECHOSENSE_ROOM_FLOOR_MIN_UTTERANCES") or 5),
         )
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tone")
 
@@ -254,6 +314,10 @@ class ToneAnalyzer:
                 print(f"[EMOTION] event={event_id} yamnet_error={type(exc).__name__}")
         rms = speech_rms(samples) if samples.size else 0.0
         baseline, ratio, count = self.baseline.observe(rms)
+        floor, floor_count = self.room_floor.observe(
+            quiet_rms(samples) if samples.size else 0.0
+        )
+        loudness_db = snr_db(rms, floor)
         signals = {
             "emotion": emotion,
             "yamnet": yamnet,
@@ -262,6 +326,9 @@ class ToneAnalyzer:
                 "baseline_rms": None if baseline is None else round(baseline, 5),
                 "ratio": None if ratio is None else round(ratio, 3),
                 "baseline_count": count,
+                "floor_rms": None if floor is None else round(floor, 6),
+                "snr_db": None if loudness_db is None else round(loudness_db, 1),
+                "floor_count": floor_count,
             },
         }
         angry = emotion.get("scores", {}).get("angry", 0.0)
@@ -270,7 +337,8 @@ class ToneAnalyzer:
             f"angry={angry:.2f} ms={emotion['ms']} status={emotion['status']} "
             f"shout={(yamnet or {}).get('shout_score', 0.0):.2f} "
             f"laughter={(yamnet or {}).get('laughter_score', 0.0):.2f} "
-            f"rms_ratio={'n/a' if ratio is None else f'{ratio:.2f}'}"
+            f"rms_ratio={'n/a' if ratio is None else f'{ratio:.2f}'} "
+            f"snr_db={'n/a' if loudness_db is None else f'{loudness_db:.1f}'}"
         )
         return signals
 

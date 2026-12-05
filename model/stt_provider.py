@@ -351,6 +351,23 @@ def _result(text, language, probability, metadata):
     return result
 
 
+SECOND_TRY_MIN_LETTERS = 3
+SECOND_TRY_MIN_SECONDS = 0.5
+
+
+def needs_second_try(text, audio, sample_rate=16000, environ=None):
+    """Scribe returned empty/very short text (< 3 letters) for a clip of
+    speech length. Off by default (ECHOSENSE_STT_SECOND_TRY=true turns it
+    on): on the noise bench (2026-11-25) it added ~6 s per clip on the Mac
+    and caught nothing; Whisper failed the decode gate or looped."""
+
+    environ = os.environ if environ is None else environ
+    if str(environ.get("ECHOSENSE_STT_SECOND_TRY", "false")).strip().lower() not in {"1", "true", "yes", "on"}:
+        return False
+    letters = sum(ch.isalpha() for ch in str(text or ""))
+    return letters < SECOND_TRY_MIN_LETTERS and len(audio) >= SECOND_TRY_MIN_SECONDS * sample_rate
+
+
 def _event_id(clip):
     return getattr(clip.audio_event, "event_id", "unavailable")
 
@@ -359,11 +376,21 @@ class HybridTranscriptionExecutor:
     """ElevenLabs always; the wrapped Whisper executor only in outage mode."""
 
     def __init__(self, whisper_executor, settings, *, client=None, health=None,
-                 clock=time.monotonic, sample_rate=16000, tone_analyzer=None):
+                 clock=time.monotonic, sample_rate=16000, tone_analyzer=None,
+                 event_id_provider=None, noise_suppressor=None):
         self.whisper = whisper_executor
+        # ECHOSENSE_NOISE_SUPPRESSION: cleans only the copy sent to ElevenLabs/
+        # Whisper; the tone analyzer and the retry queue keep the raw clip.
+        if noise_suppressor is None:
+            from audio.noise_suppression import NoiseSuppressor
+            noise_suppressor = NoiseSuppressor.from_environment()
+        self.noise_suppressor = noise_suppressor
         # model/emotion_recognizer.ToneAnalyzer: emotion2vec + YAMNet shout/
         # laughter + speech RMS, run in parallel with the STT request.
         self.tone_analyzer = tone_analyzer
+        # Returns the AudioEvent id of the clip being transcribed, so the
+        # [EMOTION] log line names its utterance.
+        self.event_id_provider = event_id_provider
         self.settings = settings
         self.sample_rate = sample_rate
         self._clock = clock
@@ -392,7 +419,9 @@ class HybridTranscriptionExecutor:
         # An explicit language is a re-decode of the same clip: no new tone.
         future = None
         if self.tone_analyzer is not None and not language:
-            future = self.tone_analyzer.start(audio, self.sample_rate)
+            future = self.tone_analyzer.start(
+                audio, self.sample_rate, event_id=self._current_event_id(),
+            )
         result = self._transcribe(audio, language, use_prompt)
         if future is not None:
             tone = self.tone_analyzer.collect(future)
@@ -402,6 +431,12 @@ class HybridTranscriptionExecutor:
                 metadata["tone"] = tone
             result.metadata = metadata
         return result
+
+    def _current_event_id(self):
+        try:
+            return str(self.event_id_provider() or "unavailable")
+        except Exception:
+            return "unavailable"
 
     def _transcribe(self, audio, language=None, use_prompt=True):
         started = self._clock()
@@ -417,11 +452,38 @@ class HybridTranscriptionExecutor:
             # Earlier clips are waiting for a retry; keep the order.
             return self._queued("awaiting_retry", started)
         try:
-            return self.elevenlabs(audio, started)
+            result = self.elevenlabs(audio, started)
         except ProviderError as exc:
             if exc.reason not in CLIP_ERRORS:
                 self.health.record_failure(exc.reason)
             return self._queued(exc.reason, started)
+        if self.whisper is not None and needs_second_try(result.text, audio, self.sample_rate):
+            return self._second_try(audio, use_prompt, result)
+        return result
+
+    def _second_try(self, audio, use_prompt, scribe_result):
+        """Scribe heard (almost) nothing in a speech clip: try local Whisper.
+
+        Whisper's text then goes through the Whisper path in whisper_stt
+        (decode-quality gate, sound-alike repair). Scribe's audio tags stay.
+        """
+
+        started = self._clock()
+        try:
+            second = self._whisper(audio, None, use_prompt, started, "elevenlabs_empty")
+        except Exception as exc:
+            print(f"[STT] second_try=failed error={type(exc).__name__}")
+            return scribe_result
+        ms = int((self._clock() - started) * 1000)
+        scribe_stt = (scribe_result.metadata or {}).get("stt", {})
+        second.metadata["stt"]["audio_tags"] = list(scribe_stt.get("audio_tags") or ())
+        second.metadata["stt"]["second_try_ms"] = ms
+        print(f"[STT] second_try=whisper reason=elevenlabs_empty ms={ms} "
+              f"chars={len((second.text or '').strip())}")
+        if not str(second.text or "").strip():
+            scribe_result.metadata["stt"]["second_try_ms"] = ms
+            return scribe_result
+        return second
 
     def elevenlabs(self, audio, started=None):
         """One ElevenLabs call; any failure is raised as ProviderError."""
@@ -430,10 +492,11 @@ class HybridTranscriptionExecutor:
         words = []
         try:
             detailed = getattr(self.client, "transcribe_detailed", None)
+            clean = self.noise_suppressor(audio, self.sample_rate)
             if callable(detailed):
-                raw_text, detected, words = detailed(audio, self.sample_rate)
+                raw_text, detected, words = detailed(clean, self.sample_rate)
             else:
-                raw_text, detected = self.client.transcribe(audio, self.sample_rate)
+                raw_text, detected = self.client.transcribe(clean, self.sample_rate)
         except ProviderError:
             raise
         except Exception as exc:  # a client bug must not lose the clip
@@ -468,8 +531,9 @@ class HybridTranscriptionExecutor:
         return _result("", self.settings.language, 0.0, {"stt": stt})
 
     def _whisper(self, audio, language, use_prompt, started, reason):
+        clean = self.noise_suppressor(audio, self.sample_rate)
         with self._whisper_lock:
-            result = self.whisper.transcribe(audio, language=language, use_prompt=use_prompt)
+            result = self.whisper.transcribe(clean, language=language, use_prompt=use_prompt)
         latency_ms = int((self._clock() - started) * 1000)
         metadata = getattr(result, "metadata", None)
         metadata = dict(metadata) if isinstance(metadata, dict) else {}
