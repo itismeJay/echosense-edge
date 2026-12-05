@@ -49,6 +49,7 @@ ANGRY_BANTER_REASON = "angry insult (AI suggested joking \u2014 check)"
 MEANING_REASON = "detected by meaning"
 MEANING_REVIEW_REASON = "possible concern \u2014 check context"
 DISTRESS_REASON = "possible victim distress"
+MOCKING_REASON = "mocking_with_laughter"
 REPEATED_REASON = "repeated"
 THREAT_REVIEW_REASON = "possible game/story talk \u2014 check context"
 # Word-list categories that are always HIGH (threats, self-harm, extortion),
@@ -436,6 +437,10 @@ def _fuse_text(text_item, acoustic_evidence, targeted_count, config, others=()):
         level = LOW if level == MEDIUM else MEDIUM
         semantic_reasons.append("media_playing:lowered_one_level")
     reasons.extend(semantic_reasons)
+    if context_adjust.PLAYFUL_REASON in adjusted.reasons:
+        # A joke cue lowered it: the alert must not also say "mocking".
+        reasons = [reason for reason in reasons if reason != MOCKING_REASON]
+        summary = summary.replace(", mocking with laughter", "")
     supporting = list(decision.supporting_evidence)
     supporting.extend(semantic_supporting)
     supporting.extend(vote.evidence())

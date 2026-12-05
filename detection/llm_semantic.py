@@ -272,7 +272,9 @@ def parse_judgement(text, *, model_id, latency_ms=0.0, input_tokens=0, output_to
         raise ValueError("confidence is outside 0-1")
     if not isinstance(data["reason"], str):
         raise ValueError("reason is not a string")
-    reason = " ".join(data["reason"].split())[:MAX_REASON_CHARS]
+    # Haiku sometimes leaks JSON punctuation into the text ("...not banter.}").
+    reason = " ".join(data["reason"].split()).rstrip('} ')
+    reason = reason[:MAX_REASON_CHARS]
     return LLMJudgement(
         status="classified",
         label=label,

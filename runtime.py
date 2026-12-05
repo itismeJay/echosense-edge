@@ -207,6 +207,7 @@ class EdgeRuntime:
                     self.coordinator.high_whatever_claude_says
                     if SEND_HIGH_BEFORE_SEMANTIC else None
                 ),
+                arrival_consumer=self.coordinator.note_text_arrival,
             ),
         ]
         for worker in self.workers:

@@ -65,7 +65,8 @@ def run_one(bench, tone, audio):
     from config import SEND_HIGH_BEFORE_SEMANTIC
     worker = TextDetectorWorker(
         detector, bench.ws.consume_transcription_result, coord.submit_text,
-        early_check=coord.high_whatever_claude_says if SEND_HIGH_BEFORE_SEMANTIC else None)
+        early_check=coord.high_whatever_claude_says if SEND_HIGH_BEFORE_SEMANTIC else None,
+        arrival_consumer=coord.note_text_arrival)
     stop = threading.Event()
 
     def ticker():

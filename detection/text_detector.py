@@ -709,9 +709,12 @@ class TextDetectorWorker:
 
     def __init__(
         self, detector, result_consumer, evidence_consumer, *,
-        max_in_flight=4, early_check=None,
+        max_in_flight=4, early_check=None, arrival_consumer=None,
     ):
         self.detector = detector
+        # EventCoordinator.note_text_arrival: the incident window counts from
+        # the transcript's arrival while Claude runs in parallel.
+        self.arrival_consumer = arrival_consumer
         self.result_consumer = result_consumer
         self.evidence_consumer = evidence_consumer
         self.early_check = early_check
@@ -775,6 +778,7 @@ class TextDetectorWorker:
                 if result is None:
                     continue
                 pending = self.detector.prepare(result)
+                self._note_arrival(pending)
                 if self._send_early(result, pending):
                     continue
                 with self._in_flight_lock:
@@ -806,6 +810,17 @@ class TextDetectorWorker:
                 _record_latency(result.get("event_id"), submission)
         except Exception as exc:
             self._fail(exc)
+
+    def _note_arrival(self, pending):
+        if self.arrival_consumer is None:
+            return
+        fields = pending.fields
+        reaction = None
+        if fields.get("victim_reaction") and not fields.get("qualifies_to_open"):
+            # Distress words come from the text alone: no need to wait for
+            # Claude before the incident can count them.
+            reaction = self.detector.complete(pending, judgement=None, commit=False)
+        self.arrival_consumer(fields["observed_monotonic"], reaction)
 
     def _send_early(self, result, pending):
         if self.early_check is None:
