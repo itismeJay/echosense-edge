@@ -52,3 +52,6 @@ data/*
 *.env
 identity*.json
 device_credentials*.json
+
+# graphify knowledge-graph output (local cache)
+graphify-out/
