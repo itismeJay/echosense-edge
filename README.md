@@ -19,10 +19,10 @@ machine-specific comes from `edge.env` or the environment.
 
 | Repo | Purpose |
 |---|---|
-| `echosense-edge` (this repo) | Raspberry Pi box: audio capture, transcription, detection, alert delivery |
-| `echosense-backend` | FastAPI API: devices, schools, classrooms, alerts, dictionary |
-| `echosense-frontend` | Web landing page and admin/teacher dashboard (Vercel) |
-| `echosense-mobile` | Mobile app for teachers (alerts and notifications) |
+| [`echosense-edge`](https://github.com/itismeJay/echosense-edge) (this repo) | Raspberry Pi box: audio capture, transcription, detection, alert delivery |
+| [`echosense-backend`](https://github.com/itismeJay/echosense-backend) | FastAPI API: devices, schools, classrooms, alerts, dictionary |
+| [`echosense-frontend`](https://github.com/itismeJay/echosense-frontend) | Web landing page and admin/teacher dashboard (Vercel) |
+| [`echosense-mobile`](https://github.com/itismeJay/echosense-mobile) | Mobile app for teachers (alerts and notifications) |
 
 ## Hardware
 
