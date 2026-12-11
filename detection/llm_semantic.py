@@ -13,9 +13,9 @@ Settings (edge.env or environment):
   ECHOSENSE_SEMANTIC_MODEL     default claude-haiku-5-5
                                (anthropic/claude-haiku-5.5 on OpenRouter)
   ECHOSENSE_SEMANTIC_TIMEOUT_S default 4
-  ECHOSENSE_SEMANTIC_REASON    off (default): minimal JSON, no "reason"
-                               sentence (about half the output tokens);
-                               on: also ask for the teacher-facing reason
+  ECHOSENSE_SEMANTIC_REASON    on (default): also ask for the teacher-facing
+                               reason; off: minimal JSON (about half the
+                               output tokens, ~100 ms faster)
 """
 
 from __future__ import annotations
@@ -314,7 +314,7 @@ class ClaudeSemanticClient:
 
     def __init__(self, *, api_key=None, model=DEFAULT_MODEL, timeout_s=DEFAULT_TIMEOUT_S,
                  client=None, auth_token=None, base_url=None, extra_body=None,
-                 with_reason=False):
+                 with_reason=True):
         if client is None:
             import anthropic
 
@@ -410,8 +410,8 @@ class SemanticGate:
         except ValueError:
             timeout_s = DEFAULT_TIMEOUT_S
         timeout_s = min(30.0, max(0.5, timeout_s))
-        with_reason = str(source.get("ECHOSENSE_SEMANTIC_REASON") or "").strip().lower() in (
-            "1", "true", "yes", "on",
+        with_reason = str(source.get("ECHOSENSE_SEMANTIC_REASON") or "on").strip().lower() not in (
+            "0", "false", "no", "off",
         )
         reason = ""
         if mode != "off" and client is None:

@@ -419,3 +419,6 @@ class AlertUpdate:
     added_terms: tuple[str, ...]
     count: int
     severity: str | None = None
+    # The incident as fused for this update: source of the added terms'
+    # backend values, observed_at and the reason line.
+    incident: "FinalizedIncident | None" = None

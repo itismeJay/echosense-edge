@@ -260,9 +260,11 @@ def deliver_alert_update(
 ) -> DeliveryResult:
     """One POST /alerts/{event_id}/update attempt (later hits of a sent alert).
 
-    Body: update_id, added_terms, count and, only when higher than every
-    level sent before, severity. ``update_id`` is also the Idempotency-Key
-    and X-EchoSense-Update-Id header, so retries are safe.
+    Body is the backend's AlertIncidentUpdate (extra fields forbidden):
+    added_terms (matched-term objects), occurrence_count, observed_at, and
+    optional severity (only when higher than every level sent) and reason.
+    ``update_id`` goes in the Update-Id header (also Idempotency-Key and
+    X-EchoSense-Update-Id), so retries are no-ops.
     """
 
     normalized_device_id = str(device_id or "").strip()
@@ -277,12 +279,19 @@ def deliver_alert_update(
     except (AttributeError, AlertPayloadValidationError):
         return DeliveryResult(PERMANENT, error_type="invalid_alert_update")
     body = {
-        "update_id": update_id,
-        "added_terms": [str(t)[:100] for t in payload.get("added_terms") or ()][:50],
-        "count": int(payload.get("count") or 0),
+        "added_terms": [
+            dict(item) for item in payload.get("added_terms") or () if isinstance(item, dict)
+        ][:50],
+        "added_evidence": [],
+        "occurrence_count": max(1, int(payload.get("occurrence_count") or 1)),
+        "observed_at": str(payload.get("observed_at") or ""),
     }
+    if not body["observed_at"]:
+        return DeliveryResult(PERMANENT, error_type="invalid_alert_update")
     if payload.get("severity"):
         body["severity"] = str(payload["severity"]).lower()
+    if payload.get("reason"):
+        body["reason"] = str(payload["reason"])[:200]
     return _post_and_classify(
         post or _SESSION.post,
         f"{api_url}/alerts/{event_id}/update",
@@ -290,6 +299,7 @@ def deliver_alert_update(
         {
             "X-EchoSense-Device-Id": device_id,
             "X-EchoSense-Device-Key": device_key,
+            "Update-Id": update_id,
             "Idempotency-Key": update_id,
             "X-EchoSense-Update-Id": update_id,
         },

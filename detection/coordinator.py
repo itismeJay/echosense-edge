@@ -287,13 +287,17 @@ class EventCoordinator:
             )
         return True
 
-    def _submit(self, evidence, trigger_type, evidence_time, wall_time):
+    def _submit(self, evidence, trigger_type, evidence_time, wall_time, *, arrival=None):
         dispatch = []
         with self._lock:
             if self._closed:
+                if arrival is not None:
+                    self._resolve_arrival(arrival)
                 raise RuntimeError("coordinator is shut down")
             effective_now = max(self._monotonic_clock(), evidence_time)
             dispatch.extend(self._finalize_due_locked(effective_now))
+            if arrival is not None:
+                self._resolve_arrival(arrival)
             active = self._active
             qualifying = evidence.qualifies_to_open
             if active is None:
@@ -477,13 +481,15 @@ class EventCoordinator:
         if not isinstance(evidence, TextEvidence):
             raise TypeError("submit_text requires TextEvidence")
         with self._lock:
-            self._resolve_arrival(evidence.observed_monotonic)
             self._remember_reaction(evidence)
+        # The arrival stays pending until the evidence is attached, so an
+        # incident it arrived inside cannot close just before it joins.
         return self._submit(
             evidence,
             "KEYWORD",
             evidence.observed_monotonic,
             evidence.observed_at,
+            arrival=evidence.observed_monotonic,
         )
 
     def submit_acoustic(self, evidence: AcousticEvidence):
@@ -683,6 +689,7 @@ class EventCoordinator:
             added_terms=added,
             count=active.sent_count,
             severity=incident.severity if higher else None,
+            incident=incident,
         )
         print(
             f"[INCIDENT] update event={update.event_id} seq={update.sequence} "

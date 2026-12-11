@@ -137,7 +137,19 @@ def scenario_repeat():
     ]
 
 
+def scenario_late_second_answer():
+    # Both said back to back; the second answer lands after the 1.5 s window.
+    return [
+        (0.0, "arrive", 0.0),
+        (0.05, "arrive", 0.05),
+        (1.3, "submit", ("Bogo ka", INSULT, 0.0)),
+        (1.9, "submit", ("Buang ka", INSULT, 0.05)),
+        (6.5, "tick", None),
+    ]
+
+
 SCENARIOS = {
+    "late_second_answer": scenario_late_second_answer,
     "single": scenario_single,
     "two_insults": scenario_two_insults,
     "reaction": scenario_reaction,
@@ -198,6 +210,13 @@ class UpdatePathTests(unittest.TestCase):
         self.assertTrue(update.added_terms)
         self.assertEqual(update.sequence, 1)
 
+    def test_hit_said_inside_the_window_joins_even_when_answered_late(self):
+        windowed, _ = play(scenario_late_second_answer(), early=False)
+        self.assertEqual(len(windowed), 1)
+        self.assertEqual(sum(1 for e in windowed[0].text_evidence if e.qualifies_to_open), 2)
+        fast, _ = play(scenario_late_second_answer(), early=True)
+        self.assertEqual([type(x).__name__ for x in fast], ["FinalizedIncident", "AlertUpdate"])
+
     def test_reaction_raises_severity_in_an_update(self):
         out, _ = play(scenario_reaction(), early=True)
         update = [x for x in out if isinstance(x, AlertUpdate)][-1]
@@ -210,12 +229,12 @@ class UpdatePathTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
 
     def test_update_payload_and_http_request(self):
-        update = AlertUpdate(
-            event_id=DEFAULT_EVENT_ID,
-            update_id="5b1a3b0e-1f7e-5d7e-9c84-3f0e2a9e4a11",
-            sequence=1, added_terms=("buang",), count=2, severity="HIGH",
+        out, _ = play(scenario_two_insults(), early=True)
+        update = replace(
+            [x for x in out if isinstance(x, AlertUpdate)][0], severity="HIGH",
         )
         payload = alert_update_payload(update)
+        self.assertEqual(json.loads(json.dumps(payload)), payload)  # outbox-safe
         calls = []
 
         class Response:
@@ -231,11 +250,20 @@ class UpdatePathTests(unittest.TestCase):
         )
         self.assertEqual(result.disposition, HTTP_DELIVERED)
         url, body, headers = calls[0]
-        self.assertEqual(url, f"https://backend.example/alerts/{DEFAULT_EVENT_ID}/update")
-        self.assertEqual(body, {
-            "update_id": update.update_id, "added_terms": ["buang"],
-            "count": 2, "severity": "high",
+        self.assertEqual(url, f"https://backend.example/alerts/{update.event_id}/update")
+        # Exactly the backend's AlertIncidentUpdate fields (extra="forbid").
+        self.assertLessEqual(set(body), {
+            "added_terms", "added_evidence", "occurrence_count",
+            "severity", "reason", "observed_at",
         })
+        self.assertEqual(body["occurrence_count"], 2)
+        self.assertEqual(body["severity"], "high")
+        sent_terms = [t["term"] for t in body["added_terms"]]
+        self.assertTrue(sent_terms)
+        self.assertLessEqual(set(sent_terms), set(update.added_terms))
+        self.assertTrue(all("match_type" in t for t in body["added_terms"]))
+        self.assertIn("T", body["observed_at"])
+        self.assertEqual(headers["Update-Id"], update.update_id)
         self.assertEqual(headers["Idempotency-Key"], update.update_id)
         self.assertEqual(headers["X-EchoSense-Update-Id"], update.update_id)
 
@@ -245,6 +273,8 @@ class UpdatePathTests(unittest.TestCase):
             added_terms=(), count=3,
         ))
         self.assertNotIn("severity", payload)
+        self.assertEqual(payload["occurrence_count"], 3)
+        self.assertEqual(payload["added_terms"], [])
 
 
 class UpdateOutboxTests(OutboxTestCase):
@@ -253,7 +283,8 @@ class UpdateOutboxTests(OutboxTestCase):
 
     def update(self, update_id, count):
         return {"event_id": DEFAULT_EVENT_ID, "update_id": update_id,
-                "sequence": count - 1, "added_terms": [], "count": count}
+                "added_terms": [], "occurrence_count": count,
+                "observed_at": "2026-12-11T00:00:00+00:00"}
 
     def test_update_waits_for_its_alert_then_goes_in_order(self):
         sent = []
@@ -320,7 +351,7 @@ class MinimalJudgementTests(unittest.TestCase):
                 "victim_distress": False, "confidence": 0.88,
             }))],
         )
-        result = ClaudeSemanticClient(client=sdk).classify(SemanticInput(transcript="Bogok ka."))
+        result = ClaudeSemanticClient(client=sdk, with_reason=False).classify(SemanticInput(transcript="Bogok ka."))
         request = sdk.messages.create.call_args.kwargs
         self.assertEqual(request["max_tokens"], MINIMAL_MAX_TOKENS)
         self.assertEqual(request["output_config"]["format"]["schema"], MINIMAL_OUTPUT_SCHEMA)
