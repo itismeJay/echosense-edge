@@ -23,6 +23,20 @@ class AfterConfigurationTests(unittest.TestCase):
         self.assertEqual(values.tone_min_absolute_rms, 400.0)
         self.assertFalse(hasattr(values, "cooldown_seconds"))
         self.assertEqual(values.max_stt_utterance_seconds, 15.0)
+
+    def test_runtime_groups_hits_for_four_seconds(self):
+        # The live runtime sends the first alert early, so the window only
+        # groups later hits into the same incident; unit tests keep 1.5 s.
+        values = detection_runtime_config_from_environment({})
+        self.assertEqual(values.post_trigger_seconds, 4.0)
+        self.assertEqual(values.event_extension_seconds, 1.5)
+        self.assertEqual(values.max_event_seconds, 6.0)
+        self.assertEqual(values.duplicate_window_seconds, 10.0)
+        self.assertTrue(values.early_alert)
+        override = detection_runtime_config_from_environment(
+            {"ECHOSENSE_INCIDENT_WINDOW_SECONDS": "1.5"}
+        )
+        self.assertEqual(override.post_trigger_seconds, 1.5)
         self.assertEqual(values.max_stt_utterance_samples, 240_000)
         self.assertEqual(values.max_stt_result_queue_pcm_bytes, 30_720_000)
 

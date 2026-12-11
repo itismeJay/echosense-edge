@@ -66,7 +66,7 @@ targeted-harm judgment from the meaning check, opens an alert.
 - “Action needed” flag for threats, self-harm, extortion, HIGH slurs or repeated HIGH alerts.
 - Review alerts (LOW, `needs_review`) for unconfirmed aimed sound-alike matches.
 - Early HIGH send: an alert that would be HIGH whatever Haiku says is sent without waiting.
-- 10 s same-terms duplicate guard; 2 s pre-trigger audio, 1.5 s incident window, 6 s maximum.
+- 10 s same-terms duplicate guard; 2 s pre-trigger audio, 4.0 s incident window (groups later hits into one alert as updates; the first alert is sent early and does not wait for it), 6 s maximum.
 
 **Delivery and device**
 - Schema-v2 alert payloads committed to a SQLite outbox; background delivery with retries and idempotency keys, survives restarts and offline periods.
