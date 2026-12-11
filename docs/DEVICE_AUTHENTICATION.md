@@ -31,7 +31,7 @@ The backend target is required and has no implicit fallback. To switch back to
 production, change only that line to:
 
 ```dotenv
-ECHOSENSE_BACKEND_BASE_URL=https://echosense-backend-75h3.onrender.com
+ECHOSENSE_BACKEND_BASE_URL=https://echosense-backend-1.onrender.com
 ```
 
 Then restart `echosense.service`. Use the same registered device ID and key for
