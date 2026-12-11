@@ -174,7 +174,7 @@ class AuthenticatedHttpDeliveryTests(unittest.TestCase):
                 self.assertFalse(post_called)
 
     def test_device_identity_mismatch_is_retained_without_http(self):
-        with patch("sender.http_client.requests.post") as post:
+        with patch("sender.http_client._SESSION.post") as post:
             result = deliver_alert_payload(
                 test_payload(),
                 api_url="http://127.0.0.1:8000",
@@ -276,7 +276,7 @@ class AuthenticatedOutboxTests(unittest.TestCase):
                 event_id = event_id_for(f"auth-{status}")
                 self.outbox.enqueue(test_payload(event_id))
                 with patch(
-                    "sender.http_client.requests.post",
+                    "sender.http_client._SESSION.post",
                     return_value=FakeResponse(status),
                 ) as post:
                     worker = self.worker()
@@ -299,7 +299,7 @@ class AuthenticatedOutboxTests(unittest.TestCase):
 
     def test_missing_credentials_are_retained_without_tight_loop(self):
         self.outbox.enqueue(test_payload())
-        with patch("sender.http_client.requests.post") as post:
+        with patch("sender.http_client._SESSION.post") as post:
             worker = self.worker(device_id="", device_key="")
             self.assertEqual(worker.run_once(), 1)
             self.assertEqual(worker.run_once(), 0)

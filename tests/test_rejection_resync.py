@@ -249,7 +249,7 @@ class DeviceCredentialsOnEveryCallTests(unittest.TestCase):
         monitored_terms.replace_backend_terms([])
 
     def test_log_upload_sends_device_credentials(self):
-        with patch.object(http_client.requests, "post") as post, patch.object(
+        with patch.object(http_client._SESSION, "post") as post, patch.object(
             http_client,
             "device_auth_headers",
             lambda: {"X-EchoSense-Device-Id": "pi-1", "X-EchoSense-Device-Key": "secret"},

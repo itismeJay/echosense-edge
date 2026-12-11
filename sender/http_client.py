@@ -19,6 +19,18 @@ from sender.payload_v2 import (
     validate_alert_payload_v2,
 )
 
+# One keep-alive session shared by alerts, heartbeat, health and log shipping,
+# so each request reuses an open TLS connection instead of a new handshake.
+# urllib3's pool is thread-safe; a dropped idle connection fails like any
+# network error (alerts retry from the outbox).
+_SESSION = requests.Session()
+_SESSION.mount(
+    "https://", requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=8)
+)
+_SESSION.mount(
+    "http://", requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=8)
+)
+
 DELIVERED = "DELIVERED"
 RETRYABLE = "RETRYABLE"
 PERMANENT = "PERMANENT"
@@ -151,7 +163,7 @@ def deliver_alert_payload(
             error_type="device_identity_mismatch",
         )
 
-    request_post = post or requests.post
+    request_post = post or _SESSION.post
     try:
         response = request_post(
             f"{api_url}/alerts/",
@@ -337,7 +349,7 @@ def _heartbeat_loop(interval, info_provider=None):
             info = {}
         info.update(model_versions())
         try:
-            response = requests.post(
+            response = _SESSION.post(
                 f"{API_URL}/system-settings/heartbeat",
                 json=info or None,
                 headers=device_auth_headers(),
@@ -362,7 +374,7 @@ def start_heartbeat(interval=60, info_provider=None):
 
 def check_backend_connection():
     try:
-        response = requests.get(f"{API_URL}/health", timeout=5)
+        response = _SESSION.get(f"{API_URL}/health", timeout=5)
         if response.status_code == 200:
             print(f"[SENDER] Backend connected!")
             return True
@@ -398,7 +410,7 @@ def push_log_line(line: str) -> None:
 
 def _send_logs_batch(lines: list) -> None:
     try:
-        requests.post(
+        _SESSION.post(
             f"{API_URL}/system/logs",
             json={"lines": lines},
             headers=device_auth_headers(),
