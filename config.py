@@ -272,7 +272,9 @@ class DetectionRuntimeConfig:
     frame_samples: int = 1_040
     pre_trigger_seconds: float = 2.0
     # Incident close window: an incident finalizes once no qualifying evidence
-    # has arrived for this long (ECHOSENSE_INCIDENT_WINDOW_SECONDS).
+    # has arrived for this long. 1.5 s here (unit tests, early_alert off); the
+    # runtime default is 4.0 s (ECHOSENSE_INCIDENT_WINDOW_SECONDS): with early
+    # alert on, the first alert does not wait for it, it only groups later hits.
     post_trigger_seconds: float = 1.5
     # Only text (or time-linked strong acoustic) evidence extends an incident.
     event_extension_seconds: float = 1.5
@@ -307,6 +309,10 @@ class DetectionRuntimeConfig:
     strong_yamnet_score: float = 0.65
     strong_tone_ratio: float = 0.40
     strong_tone_min_seconds: float = 1.0
+    # Send the alert as soon as the first hit is decided; the incident stays
+    # open and later hits go out as alert updates. Off here (tests of the
+    # windowed close); the runtime turns it on (ECHOSENSE_EARLY_ALERT).
+    early_alert: bool = False
 
     def __post_init__(self):
         if self.sample_rate != 16_000:
@@ -451,7 +457,7 @@ def detection_runtime_config_from_environment(environ=None):
     # ECHOSENSE_INCIDENT_WINDOW_SECONDS is the close window after an incident
     # opens; the older ECHOSENSE_POST_TRIGGER_SECONDS still wins when set.
     incident_window = _source_float(
-        source, "ECHOSENSE_INCIDENT_WINDOW_SECONDS", 1.5
+        source, "ECHOSENSE_INCIDENT_WINDOW_SECONDS", 4.0
     )
     if source.get("ECHOSENSE_ACOUSTIC_ONLY_ALERTS") not in (None, ""):
         print(
@@ -474,6 +480,7 @@ def detection_runtime_config_from_environment(environ=None):
         duplicate_window_seconds=_source_float(
             source, "ECHOSENSE_DUPLICATE_WINDOW_SECONDS", 10.0
         ),
+        early_alert=parse_boolean(source.get("ECHOSENSE_EARLY_ALERT"), default=True),
         audio_queue_frames=_source_int(
             source, "ECHOSENSE_AUDIO_QUEUE_FRAMES", 64
         ),
@@ -538,6 +545,29 @@ OUTBOX_REQUEST_TIMEOUT_SECONDS = _environment_float(
     "ECHOSENSE_OUTBOX_REQUEST_TIMEOUT_SECONDS",
     10.0,
     minimum=0.5,
+)
+def _environment_delays(name, default):
+    """Comma-separated positive seconds ("2,5,15"); an empty value disables."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return tuple(default)
+    values = []
+    for part in raw.split(","):
+        try:
+            value = float(part.strip())
+        except ValueError:
+            continue
+        if value > 0:
+            values.append(value)
+    return tuple(values)
+
+
+# Fast first retries for an alert POST (seconds after attempts 1, 2, 3). Later
+# attempts continue on the slower exponential schedule below, skipping its steps
+# that are not longer than the last fast one (5, 15 → 45, 135, 300).
+OUTBOX_EARLY_RETRY_DELAYS_SECONDS = _environment_delays(
+    "ECHOSENSE_OUTBOX_EARLY_RETRY_DELAYS",
+    (2.0, 5.0, 15.0),
 )
 OUTBOX_INITIAL_RETRY_DELAY_SECONDS = _environment_float(
     "ECHOSENSE_OUTBOX_INITIAL_RETRY_DELAY_SECONDS",

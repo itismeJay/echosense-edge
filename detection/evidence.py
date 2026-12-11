@@ -403,3 +403,22 @@ class FinalizedIncident:
             for value in self.waveform_snapshot
         ):
             raise ValueError("waveform snapshot is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class AlertUpdate:
+    """A later hit in an incident whose alert was already sent.
+
+    Sent as POST /alerts/{event_id}/update through the outbox. ``severity``
+    is set only when it is higher than every level sent before.
+    """
+
+    event_id: str
+    update_id: str
+    sequence: int
+    added_terms: tuple[str, ...]
+    count: int
+    severity: str | None = None
+    # The incident as fused for this update: source of the added terms'
+    # backend values, observed_at and the reason line.
+    incident: "FinalizedIncident | None" = None

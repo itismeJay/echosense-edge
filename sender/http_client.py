@@ -19,6 +19,18 @@ from sender.payload_v2 import (
     validate_alert_payload_v2,
 )
 
+# One keep-alive session shared by alerts, heartbeat, health and log shipping,
+# so each request reuses an open TLS connection instead of a new handshake.
+# urllib3's pool is thread-safe; a dropped idle connection fails like any
+# network error (alerts retry from the outbox).
+_SESSION = requests.Session()
+_SESSION.mount(
+    "https://", requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=8)
+)
+_SESSION.mount(
+    "http://", requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=8)
+)
+
 DELIVERED = "DELIVERED"
 RETRYABLE = "RETRYABLE"
 PERMANENT = "PERMANENT"
@@ -151,16 +163,27 @@ def deliver_alert_payload(
             error_type="device_identity_mismatch",
         )
 
-    request_post = post or requests.post
+    return _post_and_classify(
+        post or _SESSION.post,
+        f"{api_url}/alerts/",
+        payload,
+        {
+            "X-EchoSense-Device-Id": device_id,
+            "X-EchoSense-Device-Key": device_key,
+            "Idempotency-Key": stable_event_id,
+        },
+        request_timeout,
+    )
+
+
+def _post_and_classify(request_post, url, payload, headers, request_timeout):
+    """One POST; classify the acknowledgement like an alert delivery."""
+
     try:
         response = request_post(
-            f"{api_url}/alerts/",
+            url,
             json=payload,
-            headers={
-                "X-EchoSense-Device-Id": device_id,
-                "X-EchoSense-Device-Key": device_key,
-                "Idempotency-Key": stable_event_id,
-            },
+            headers=headers,
             timeout=request_timeout,
         )
     except requests.Timeout:
@@ -222,6 +245,65 @@ def deliver_alert_payload(
         RETRYABLE,
         http_status=status,
         error_type=f"unexpected_http_{status}",
+    )
+
+
+
+def deliver_alert_update(
+    payload,
+    *,
+    api_url=API_URL,
+    timeout=10.0,
+    device_id=ECHOSENSE_DEVICE_ID,
+    device_key=ECHOSENSE_DEVICE_KEY,
+    post=None,
+) -> DeliveryResult:
+    """One POST /alerts/{event_id}/update attempt (later hits of a sent alert).
+
+    Body is the backend's AlertIncidentUpdate (extra fields forbidden):
+    added_terms (matched-term objects), occurrence_count, observed_at, and
+    optional severity (only when higher than every level sent) and reason.
+    ``update_id`` goes in the Update-Id header (also Idempotency-Key and
+    X-EchoSense-Update-Id), so retries are no-ops.
+    """
+
+    normalized_device_id = str(device_id or "").strip()
+    normalized_device_key = str(device_key or "").strip()
+    if not normalized_device_id or not normalized_device_key:
+        return DeliveryResult(AUTHENTICATION, error_type="device_credentials_missing")
+    if not _valid_backend_url(api_url):
+        return DeliveryResult(RETRYABLE, error_type="backend_url_invalid")
+    try:
+        event_id = normalize_event_id(payload.get("event_id"))
+        update_id = normalize_event_id(payload.get("update_id"))
+    except (AttributeError, AlertPayloadValidationError):
+        return DeliveryResult(PERMANENT, error_type="invalid_alert_update")
+    body = {
+        "added_terms": [
+            dict(item) for item in payload.get("added_terms") or () if isinstance(item, dict)
+        ][:50],
+        "added_evidence": [],
+        "occurrence_count": max(1, int(payload.get("occurrence_count") or 1)),
+        "observed_at": str(payload.get("observed_at") or ""),
+    }
+    if not body["observed_at"]:
+        return DeliveryResult(PERMANENT, error_type="invalid_alert_update")
+    if payload.get("severity"):
+        body["severity"] = str(payload["severity"]).lower()
+    if payload.get("reason"):
+        body["reason"] = str(payload["reason"])[:200]
+    return _post_and_classify(
+        post or _SESSION.post,
+        f"{api_url}/alerts/{event_id}/update",
+        body,
+        {
+            "X-EchoSense-Device-Id": device_id,
+            "X-EchoSense-Device-Key": device_key,
+            "Update-Id": update_id,
+            "Idempotency-Key": update_id,
+            "X-EchoSense-Update-Id": update_id,
+        },
+        float(timeout),
     )
 
 
@@ -337,7 +419,7 @@ def _heartbeat_loop(interval, info_provider=None):
             info = {}
         info.update(model_versions())
         try:
-            response = requests.post(
+            response = _SESSION.post(
                 f"{API_URL}/system-settings/heartbeat",
                 json=info or None,
                 headers=device_auth_headers(),
@@ -362,7 +444,7 @@ def start_heartbeat(interval=60, info_provider=None):
 
 def check_backend_connection():
     try:
-        response = requests.get(f"{API_URL}/health", timeout=5)
+        response = _SESSION.get(f"{API_URL}/health", timeout=5)
         if response.status_code == 200:
             print(f"[SENDER] Backend connected!")
             return True
@@ -398,7 +480,7 @@ def push_log_line(line: str) -> None:
 
 def _send_logs_batch(lines: list) -> None:
     try:
-        requests.post(
+        _SESSION.post(
             f"{API_URL}/system/logs",
             json={"lines": lines},
             headers=device_auth_headers(),

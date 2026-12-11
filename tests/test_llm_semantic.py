@@ -185,7 +185,7 @@ class ClaudeClientRequestTests(unittest.TestCase):
                              "victim_distress": True, "confidence": 0.9,
                              "reason": "Name-calling."})
         sdk, calls = self.fake_sdk(answer)
-        client = ClaudeSemanticClient(client=sdk)
+        client = ClaudeSemanticClient(client=sdk, with_reason=True)
         result = client.classify(SemanticInput(
             transcript="bogo ka", previous_turns=("a", "b"), language="ceb",
             matched_terms=("bogo",), emotion="angry", angry_tone=True,

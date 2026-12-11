@@ -46,3 +46,12 @@ data/identity*.json
 data/device_credentials*.json
 data/*
 !data/.gitkeep
+
+# Secrets anywhere in the tree (env files, box identity and keys)
+.env.*
+*.env
+identity*.json
+device_credentials*.json
+
+# graphify knowledge-graph output (local cache)
+graphify-out/

@@ -239,7 +239,7 @@ class AlertPayloadV2Tests(unittest.TestCase):
         service.enqueue_payload.return_value = False
         end = datetime(2026, 8, 4, tzinfo=timezone.utc)
 
-        with patch("sender.http_client.requests.post") as post:
+        with patch("sender.http_client._SESSION.post") as post:
             queued = send_alert(
                 "HIGH",
                 0.9,

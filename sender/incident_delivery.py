@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from config import DASHBOARD_TEST_MODE, ECHOSENSE_DEVICE_ID
-from detection.evidence import FinalizedIncident
+from detection.evidence import AlertUpdate, FinalizedIncident
 from sender.http_client import send_alert
 
 
@@ -91,6 +93,28 @@ def _tone_context(incident):
     return context
 
 
+def _matched_term_values(qualifying_text, only_terms=None):
+    """Backend matched_terms objects of the deciding terms (max 50)."""
+
+    matched = []
+    seen = set()
+    for evidence in qualifying_text:
+        for item in evidence.matched_terms:
+            if item.term not in evidence.decision_terms:
+                continue
+            if only_terms is not None and item.term not in only_terms:
+                continue
+            value = item.backend_value()
+            identity = value.get("term_id") or value.get("term")
+            if identity in seen:
+                continue
+            seen.add(identity)
+            matched.append(value)
+            if len(matched) >= 50:
+                return matched
+    return matched
+
+
 def finalized_incident_send_arguments(
     incident: FinalizedIncident,
     *,
@@ -109,22 +133,7 @@ def finalized_incident_send_arguments(
         for evidence in qualifying_text
         for term in evidence.decision_terms
     ))[:50]
-    matched = []
-    seen = set()
-    for evidence in qualifying_text:
-        for item in evidence.matched_terms:
-            if item.term not in evidence.decision_terms:
-                continue
-            value = item.backend_value()
-            identity = value.get("term_id") or value.get("term")
-            if identity in seen:
-                continue
-            seen.add(identity)
-            matched.append(value)
-            if len(matched) >= 50:
-                break
-        if len(matched) >= 50:
-            break
+    matched = _matched_term_values(qualifying_text)
     acoustic = _strongest_acoustic(incident.acoustic_evidence)
     tone = max(
         incident.acoustic_evidence,
@@ -206,3 +215,46 @@ def enqueue_finalized_incident(
         device_identifier=device_identifier,
         dashboard_test_mode=dashboard_test_mode,
     )))
+
+
+def alert_update_payload(update: AlertUpdate) -> dict:
+    """Outbox body of one alert update (no transcript, no audio)."""
+
+    if not isinstance(update, AlertUpdate):
+        raise TypeError("update must be AlertUpdate")
+    incident = update.incident
+    added = set(update.added_terms)
+    terms = []
+    if incident is not None and added:
+        terms = _matched_term_values(
+            tuple(item for item in incident.text_evidence if item.qualifies_to_open),
+            only_terms=added,
+        )
+    observed_at = (
+        incident.finalized_at if incident is not None else datetime.now(timezone.utc)
+    )
+    # "event_id"/"update_id" route the request (URL, Update-Id header); the
+    # rest is the backend's AlertIncidentUpdate body.
+    payload = {
+        "event_id": update.event_id,
+        "update_id": update.update_id,
+        "added_terms": terms,
+        "occurrence_count": max(1, int(update.count)),
+        "observed_at": observed_at.astimezone(timezone.utc).isoformat(),
+    }
+    if update.severity:
+        payload["severity"] = update.severity.lower()
+    reason = " ".join(str(getattr(incident, "summary", "") or "").split())[:200]
+    if reason:
+        payload["reason"] = reason
+    return payload
+
+
+def enqueue_alert_update(update: AlertUpdate, *, enqueue=None):
+    """SQLite-enqueue one alert update behind its alert."""
+
+    if enqueue is None:
+        from sender.delivery import get_alert_delivery_service
+
+        enqueue = get_alert_delivery_service().enqueue_update
+    return bool(enqueue(alert_update_payload(update)))

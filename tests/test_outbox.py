@@ -529,9 +529,56 @@ class OutboxWorkerTests(OutboxTestCase):
             DELIVERED,
         )
 
+    def test_fast_retries_then_slower_backoff(self):
+        worker = self.worker(
+            lambda _payload: DeliveryResult(HTTP_RETRYABLE),
+            max_retry_delay_seconds=300.0,
+            early_retry_delays_seconds=(2.0, 5.0, 15.0),
+        )
+        self.assertEqual(
+            [worker.retry_delay_seconds(n) for n in range(1, 8)],
+            [2.0, 5.0, 15.0, 45.0, 135.0, 300.0, 300.0],
+        )
+
+    def test_fast_retries_still_honor_retry_after(self):
+        worker = self.worker(
+            lambda _payload: DeliveryResult(HTTP_RETRYABLE),
+            early_retry_delays_seconds=(2.0, 5.0, 15.0),
+        )
+        self.assertEqual(worker.retry_delay_seconds(1, retry_after_seconds=20.0), 20.0)
+
+    def test_every_retry_sends_the_same_idempotency_key(self):
+        from sender import http_client
+
+        self.outbox.enqueue(test_payload())
+        keys = []
+
+        def deliver(payload):
+            keys.append(http_client.normalize_event_id(payload["event_id"]))
+            return DeliveryResult(HTTP_RETRYABLE, error_type="timeout")
+
+        worker = self.worker(deliver, early_retry_delays_seconds=(2.0, 5.0, 15.0))
+        for delay in (0.0, 2.0, 5.0, 15.0):
+            self.clock.advance(delay)
+            self.assertEqual(worker.run_once(max_records=1), 1)
+        self.assertEqual(len(keys), 4)
+        self.assertEqual(len(set(keys)), 1)
+
+    def test_idle_wait_ends_when_the_next_retry_is_due(self):
+        self.outbox.enqueue(test_payload())
+        worker = self.worker(
+            lambda _payload: DeliveryResult(HTTP_RETRYABLE),
+            poll_interval_seconds=1.0,
+            early_retry_delays_seconds=(2.0, 5.0, 15.0),
+        )
+        worker.run_once(max_records=1)
+        self.clock.advance(1.5)
+        self.assertAlmostEqual(worker._idle_wait_seconds(), 0.5, places=3)
+
     def test_backoff_increases_and_is_capped(self):
         worker = self.worker(
-            lambda _payload: DeliveryResult(HTTP_RETRYABLE)
+            lambda _payload: DeliveryResult(HTTP_RETRYABLE),
+            early_retry_delays_seconds=(),
         )
         self.assertEqual(worker.retry_delay_seconds(1), 5.0)
         self.assertEqual(worker.retry_delay_seconds(2), 15.0)
@@ -541,7 +588,7 @@ class OutboxWorkerTests(OutboxTestCase):
     def test_jitter_remains_in_configured_range(self):
         low_worker = OutboxDeliveryWorker(
             self.outbox,
-            self.settings(),
+            self.settings(early_retry_delays_seconds=()),
             deliver=lambda _payload: DeliveryResult(HTTP_RETRYABLE),
             clock=self.clock,
             random_uniform=lambda low, high: low,
@@ -549,7 +596,7 @@ class OutboxWorkerTests(OutboxTestCase):
         )
         high_worker = OutboxDeliveryWorker(
             self.outbox,
-            self.settings(),
+            self.settings(early_retry_delays_seconds=()),
             deliver=lambda _payload: DeliveryResult(HTTP_RETRYABLE),
             clock=self.clock,
             random_uniform=lambda low, high: high,

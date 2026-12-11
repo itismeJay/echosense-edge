@@ -270,7 +270,7 @@ class TextPipelineHardeningTests(unittest.TestCase):
         self.assertFalse(queued)
         sender.assert_called_once()
         led.alert.assert_not_called()
-        with patch("sender.http_client.requests.post") as post:
+        with patch("sender.http_client._SESSION.post") as post:
             process_transcription_result(result, detector, led, sender)
         post.assert_not_called()
 
@@ -304,7 +304,7 @@ class TextPipelineHardeningTests(unittest.TestCase):
         detector.process_with_audio.return_value = _alert_for(result)
         sender = Mock(return_value=True)
 
-        with patch("sender.http_client.requests.post") as post:
+        with patch("sender.http_client._SESSION.post") as post:
             process_transcription_result(result, detector, Mock(), sender)
 
         post.assert_not_called()

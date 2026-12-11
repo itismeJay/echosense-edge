@@ -94,7 +94,7 @@ class ModelVersionTests(unittest.TestCase):
             raise SystemExit  # stop the loop after one heartbeat
 
         with mock.patch.object(http_client.time, "sleep"), \
-                mock.patch.object(http_client.requests, "post", side_effect=fake_post):
+                mock.patch.object(http_client._SESSION, "post", side_effect=fake_post):
             with self.assertRaises(SystemExit):
                 http_client._heartbeat_loop(60, lambda: {"ip": "10.0.0.2"})
         body = captured["json"]

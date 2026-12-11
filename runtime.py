@@ -48,7 +48,8 @@ from sender.dashboard_test import (
     validate_dashboard_test_configuration,
 )
 from sender.http_client import check_backend_connection, start_heartbeat
-from sender.incident_delivery import enqueue_finalized_incident
+from detection.evidence import AlertUpdate
+from sender.incident_delivery import enqueue_alert_update, enqueue_finalized_incident
 
 
 class EdgeRuntime:
@@ -75,6 +76,8 @@ class EdgeRuntime:
         self.started = False
 
     def _finalize(self, incident):
+        if isinstance(incident, AlertUpdate):
+            return enqueue_alert_update(incident)
         queued = enqueue_finalized_incident(incident)
         if queued:
             LATENCY.mark_incident(incident.event_id, "incident_enqueued")
@@ -219,7 +222,12 @@ class EdgeRuntime:
 
     def run(self):
         self.start()
-        while not self.stop_event.wait(0.1):
+        while not self.stop_event.is_set():
+            # Sleeps until the incident's close is due or new evidence
+            # arrives (no fixed polling tick); 0.5 s bounds the health checks.
+            self.coordinator.wait_until_due(max_wait=0.5)
+            if self.stop_event.is_set():
+                break
             self.coordinator.tick()
             error = getattr(self.source, "error", None)
             if error is None:
