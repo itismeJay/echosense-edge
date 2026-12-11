@@ -539,6 +539,29 @@ OUTBOX_REQUEST_TIMEOUT_SECONDS = _environment_float(
     10.0,
     minimum=0.5,
 )
+def _environment_delays(name, default):
+    """Comma-separated positive seconds ("2,5,15"); an empty value disables."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return tuple(default)
+    values = []
+    for part in raw.split(","):
+        try:
+            value = float(part.strip())
+        except ValueError:
+            continue
+        if value > 0:
+            values.append(value)
+    return tuple(values)
+
+
+# Fast first retries for an alert POST (seconds after attempts 1, 2, 3). Later
+# attempts continue on the slower exponential schedule below, skipping its steps
+# that are not longer than the last fast one (5, 15 → 45, 135, 300).
+OUTBOX_EARLY_RETRY_DELAYS_SECONDS = _environment_delays(
+    "ECHOSENSE_OUTBOX_EARLY_RETRY_DELAYS",
+    (2.0, 5.0, 15.0),
+)
 OUTBOX_INITIAL_RETRY_DELAY_SECONDS = _environment_float(
     "ECHOSENSE_OUTBOX_INITIAL_RETRY_DELAY_SECONDS",
     5.0,

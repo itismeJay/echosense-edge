@@ -22,6 +22,7 @@ from config import (
     OUTBOX_BUSY_TIMEOUT_MS,
     OUTBOX_DATABASE_PATH,
     OUTBOX_DELIVERED_RETENTION_DAYS,
+    OUTBOX_EARLY_RETRY_DELAYS_SECONDS,
     OUTBOX_ENABLED,
     OUTBOX_HEALTH_LOG_INTERVAL_SECONDS,
     OUTBOX_INITIAL_RETRY_DELAY_SECONDS,
@@ -66,6 +67,7 @@ class DeliverySettings:
         OUTBOX_INITIAL_RETRY_DELAY_SECONDS
     )
     backoff_multiplier: float = OUTBOX_BACKOFF_MULTIPLIER
+    early_retry_delays_seconds: tuple = OUTBOX_EARLY_RETRY_DELAYS_SECONDS
     max_retry_delay_seconds: float = OUTBOX_MAX_RETRY_DELAY_SECONDS
     jitter_percent: float = OUTBOX_JITTER_PERCENT
     stale_sending_seconds: float = OUTBOX_STALE_SENDING_SECONDS
@@ -211,6 +213,9 @@ class OutboxDeliveryWorker:
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
+            # Clear before working, so a wake() that arrives while records are
+            # being processed is never lost to a later clear().
+            self._wake_event.clear()
             try:
                 processed = self.run_once()
                 self._maybe_log_health()
@@ -222,8 +227,19 @@ class OutboxDeliveryWorker:
                 )
             if processed:
                 continue
-            self._wake_event.wait(self.settings.poll_interval_seconds)
-            self._wake_event.clear()
+            self._wake_event.wait(self._idle_wait_seconds())
+
+    def _idle_wait_seconds(self) -> float:
+        """Sleep until the next scheduled retry is due, at most one poll interval."""
+
+        poll = self.settings.poll_interval_seconds
+        try:
+            due = self.outbox.next_attempt_due(now=self._clock())
+        except Exception:
+            return poll
+        if due is None:
+            return poll
+        return max(0.05, min(poll, (due - self._clock()).total_seconds()))
 
     def run_once(self, *, max_records=None) -> int:
         self._recover_stale()
@@ -420,11 +436,31 @@ class OutboxDeliveryWorker:
         *,
         retry_after_seconds=None,
     ) -> float:
-        exponent = max(0, int(attempt_count) - 1)
+        attempt = max(1, int(attempt_count))
+        early = tuple(self.settings.early_retry_delays_seconds or ())
+        if attempt <= len(early):
+            # Fixed fast retries, no jitter: one box, so no herd to spread.
+            delay = max(self.settings.poll_interval_seconds, float(early[attempt - 1]))
+            if retry_after_seconds is not None:
+                delay = max(delay, max(0.0, float(retry_after_seconds)))
+            return min(self.settings.max_retry_delay_seconds, delay)
+        exponent = attempt - 1
+        if early:
+            # Continue on the slower schedule past the last fast delay.
+            floor = float(early[-1])
+            first = 0
+            while (
+                self.settings.initial_retry_delay_seconds
+                * (self.settings.backoff_multiplier ** first) <= floor
+                and self.settings.backoff_multiplier > 1.0
+                and first < 64
+            ):
+                first += 1
+            exponent = first + (attempt - len(early) - 1)
         base = min(
             self.settings.max_retry_delay_seconds,
             self.settings.initial_retry_delay_seconds
-            * (self.settings.backoff_multiplier ** exponent),
+            * (self.settings.backoff_multiplier ** min(exponent, 64)),
         )
         spread = base * self.settings.jitter_percent
         jittered = base + self._random_uniform(-spread, spread)

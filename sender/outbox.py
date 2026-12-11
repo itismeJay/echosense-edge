@@ -778,6 +778,20 @@ class AlertOutbox:
             )
         return deleted
 
+    def next_attempt_due(self, *, now=None) -> datetime | None:
+        """Earliest next_attempt_at of a record waiting to be sent, or None."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT MIN(next_attempt_at) AS due
+                FROM alert_outbox
+                WHERE status IN (?, ?)
+                """,
+                (PENDING, FAILED_RETRYABLE),
+            ).fetchone()
+        return parse_utc_timestamp(row["due"]) if row and row["due"] else None
+
     def get_record(self, event_id: str) -> OutboxRecord | None:
         with self._connection() as connection:
             row = connection.execute(
