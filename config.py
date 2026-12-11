@@ -307,6 +307,10 @@ class DetectionRuntimeConfig:
     strong_yamnet_score: float = 0.65
     strong_tone_ratio: float = 0.40
     strong_tone_min_seconds: float = 1.0
+    # Send the alert as soon as the first hit is decided; the incident stays
+    # open and later hits go out as alert updates. Off here (tests of the
+    # windowed close); the runtime turns it on (ECHOSENSE_EARLY_ALERT).
+    early_alert: bool = False
 
     def __post_init__(self):
         if self.sample_rate != 16_000:
@@ -474,6 +478,7 @@ def detection_runtime_config_from_environment(environ=None):
         duplicate_window_seconds=_source_float(
             source, "ECHOSENSE_DUPLICATE_WINDOW_SECONDS", 10.0
         ),
+        early_alert=parse_boolean(source.get("ECHOSENSE_EARLY_ALERT"), default=True),
         audio_queue_frames=_source_int(
             source, "ECHOSENSE_AUDIO_QUEUE_FRAMES", 64
         ),

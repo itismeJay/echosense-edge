@@ -102,6 +102,9 @@ class OutboxRecord:
     lease_expires_at: str | None
     # How many times a backend rejection (4xx) was retried after a dictionary re-sync.
     rejection_retry_count: int = 0
+    # "alert" (POST /alerts/) or "update" (POST /alerts/{parent}/update).
+    kind: str = "alert"
+    parent_event_id: str | None = None
 
 
 def utc_now() -> datetime:
@@ -175,6 +178,8 @@ class AlertOutbox:
         "last_http_status": "INTEGER",
         "lease_expires_at": "TEXT",
         "rejection_retry_count": "INTEGER NOT NULL DEFAULT 0",
+        "kind": "TEXT NOT NULL DEFAULT 'alert'",
+        "parent_event_id": "TEXT",
     }
 
     def __init__(
@@ -370,6 +375,58 @@ class AlertOutbox:
         self._logger(f"[OUTBOX] {action} event={event_id}")
         return EnqueueResult(int(row["id"]), event_id, inserted)
 
+    def enqueue_update(self, payload: dict) -> EnqueueResult:
+        """Queue one alert update; it is sent after its alert, in order."""
+
+        if not isinstance(payload, dict):
+            raise OutboxSerializationError("payload must be a dictionary")
+        update_id = str(payload.get("update_id") or "").strip()
+        parent = str(payload.get("event_id") or "").strip()
+        if not update_id or not parent or update_id == parent:
+            raise OutboxSerializationError("update_id and event_id are required")
+        if _contains_raw_audio(payload):
+            raise OutboxSerializationError(
+                "raw audio fields are not allowed in the outbox"
+            )
+        try:
+            payload_json = json.dumps(
+                payload, ensure_ascii=False, allow_nan=False,
+                separators=(",", ":"), sort_keys=True,
+            )
+        except (TypeError, ValueError) as exc:
+            raise OutboxSerializationError(type(exc).__name__) from exc
+        now = utc_timestamp(self._clock())
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO alert_outbox (
+                        event_id, payload_json, status, attempt_count,
+                        next_attempt_at, created_at, updated_at,
+                        kind, parent_event_id
+                    ) VALUES (?, ?, ?, 0, ?, ?, ?, 'update', ?)
+                    ON CONFLICT(event_id) DO NOTHING
+                    """,
+                    (update_id, payload_json, PENDING, now, now, now, parent),
+                )
+                inserted = cursor.rowcount == 1
+                row = connection.execute(
+                    "SELECT id FROM alert_outbox WHERE event_id = ?",
+                    (update_id,),
+                ).fetchone()
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        if row is None:
+            raise OutboxStorageError("record missing after enqueue")
+        self._logger(
+            f"[OUTBOX] {'queued' if inserted else 'duplicate retained'} "
+            f"update={update_id} event={parent}"
+        )
+        return EnqueueResult(int(row["id"]), update_id, inserted)
+
     def recover_stale_sending(self, *, now=None) -> int:
         current = now or self._clock()
         timestamp = utc_timestamp(current)
@@ -427,6 +484,22 @@ class AlertOutbox:
                     FROM alert_outbox
                     WHERE status IN (?, ?)
                       AND next_attempt_at <= ?
+                      AND (
+                          kind = 'alert'
+                          OR (
+                              EXISTS (
+                                  SELECT 1 FROM alert_outbox parent
+                                  WHERE parent.event_id = alert_outbox.parent_event_id
+                                    AND parent.status IN ('DELIVERED', 'RESOLVED')
+                              )
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM alert_outbox earlier
+                                  WHERE earlier.parent_event_id = alert_outbox.parent_event_id
+                                    AND earlier.id < alert_outbox.id
+                                    AND earlier.status IN ('PENDING', 'SENDING', 'FAILED_RETRYABLE')
+                              )
+                          )
+                      )
                     ORDER BY next_attempt_at ASC, id ASC
                     LIMIT 1
                     """,
@@ -787,6 +860,22 @@ class AlertOutbox:
                 SELECT MIN(next_attempt_at) AS due
                 FROM alert_outbox
                 WHERE status IN (?, ?)
+                  AND (
+                      kind = 'alert'
+                      OR (
+                          EXISTS (
+                              SELECT 1 FROM alert_outbox parent
+                              WHERE parent.event_id = alert_outbox.parent_event_id
+                                AND parent.status IN ('DELIVERED', 'RESOLVED')
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM alert_outbox earlier
+                              WHERE earlier.parent_event_id = alert_outbox.parent_event_id
+                                AND earlier.id < alert_outbox.id
+                                AND earlier.status IN ('PENDING', 'SENDING', 'FAILED_RETRYABLE')
+                          )
+                      )
+                  )
                 """,
                 (PENDING, FAILED_RETRYABLE),
             ).fetchone()
@@ -921,6 +1010,10 @@ class AlertOutbox:
             rejection_retry_count=int(
                 (row["rejection_retry_count"] if "rejection_retry_count" in row.keys() else 0)
                 or 0
+            ),
+            kind=str((row["kind"] if "kind" in row.keys() else None) or "alert"),
+            parent_event_id=(
+                row["parent_event_id"] if "parent_event_id" in row.keys() else None
             ),
         )
 

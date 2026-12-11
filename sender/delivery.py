@@ -42,6 +42,7 @@ from sender.http_client import (
     RETRYABLE as HTTP_RETRYABLE,
     DeliveryResult,
     deliver_alert_payload,
+    deliver_alert_update,
 )
 from sender.outbox import (
     AlertOutbox,
@@ -122,6 +123,7 @@ class OutboxDeliveryWorker:
         resync: Callable[[], bool] | None = None,
         refresh_payload: Callable[[dict], dict] | None = None,
         dashboard_verifier=None,
+        deliver_update: Callable[[dict], DeliveryResult] | None = None,
     ):
         self.outbox = outbox
         self.settings = settings
@@ -130,6 +132,15 @@ class OutboxDeliveryWorker:
         self._clock = clock
         self._random_uniform = random_uniform or random.uniform
         self._logger = logger
+        self._deliver_update = deliver_update or (
+            lambda payload: deliver_alert_update(
+                payload,
+                api_url=self.settings.api_url,
+                timeout=self.settings.request_timeout_seconds,
+                device_id=self.settings.device_id,
+                device_key=self.settings.device_key,
+            )
+        )
         self._deliver = deliver or (
             lambda payload: deliver_alert_payload(
                 payload,
@@ -258,7 +269,64 @@ class OutboxDeliveryWorker:
             processed += 1
         return processed
 
+    def _process_update(self, record: OutboxRecord) -> None:
+        """Deliver one alert update; same retries, no dictionary re-sync."""
+
+        try:
+            payload = json.loads(record.payload_json)
+            if not isinstance(payload, dict) or str(payload.get("update_id")) != record.event_id:
+                raise ValueError("stored update_id mismatch")
+        except (TypeError, ValueError):
+            self.outbox.mark_permanent_failure(
+                record.id, error_type="corrupt_payload",
+                error="stored update requires review", now=self._clock(),
+            )
+            return
+        label = f"update={record.event_id} event={record.parent_event_id}"
+        try:
+            result = self._deliver_update(payload)
+        except Exception as exc:
+            result = DeliveryResult(
+                HTTP_RETRYABLE,
+                error_type=f"delivery_callable_{type(exc).__name__.lower()}",
+            )
+        if result.disposition == HTTP_DELIVERED:
+            self.outbox.mark_delivered(record.id, http_status=result.http_status, now=self._clock())
+            self._logger(f"[OUTBOX] delivered {label} http={result.http_status}")
+            return
+        if result.disposition == HTTP_PERMANENT:
+            self.outbox.mark_permanent_failure(
+                record.id,
+                error_type=result.error_type or "permanent_failure",
+                error="backend rejected alert update",
+                http_status=result.http_status,
+                now=self._clock(),
+            )
+            self._logger(
+                f"[OUTBOX] ERROR alert update NOT delivered {label} "
+                f"type={result.error_type or 'permanent_failure'} http={result.http_status}"
+            )
+            return
+        delay = self.retry_delay_seconds(
+            record.attempt_count, retry_after_seconds=result.retry_after_seconds,
+        )
+        self.outbox.mark_retryable_failure(
+            record.id,
+            next_attempt_at=self._clock() + timedelta(seconds=delay),
+            error_type=result.error_type or "retryable_failure",
+            error="temporary delivery failure",
+            http_status=result.http_status,
+            now=self._clock(),
+        )
+        self._logger(
+            f"[OUTBOX] retry scheduled {label} "
+            f"type={result.error_type or 'retryable_failure'} delay_seconds={delay:.3f}"
+        )
+
     def _process_record(self, record: OutboxRecord) -> None:
+        if record.kind == "update":
+            self._process_update(record)
+            return
         try:
             payload = json.loads(record.payload_json)
             if not isinstance(payload, dict):
@@ -602,6 +670,25 @@ class AlertDeliveryService:
         if self._outbox is not None:
             self._outbox.close()
         return stopped
+
+    def enqueue_update(self, payload: dict) -> bool:
+        if not self._ensure_ready():
+            self._logger(
+                "[OUTBOX] alert update not durably queued "
+                f"database_error_type={self._last_database_error_type or 'disabled'}"
+            )
+            return False
+        try:
+            result = self._outbox.enqueue_update(payload)
+        except OutboxError as exc:
+            self._logger(
+                "[OUTBOX] alert update not durably queued "
+                f"database_error_type={getattr(exc, 'code', type(exc).__name__)}"
+            )
+            return False
+        if self._worker is not None:
+            self._worker.wake()
+        return bool(result.record_id)
 
     def enqueue_payload(self, payload: dict) -> bool:
         if not self._ensure_ready():

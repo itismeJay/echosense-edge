@@ -8,13 +8,18 @@ from datetime import datetime, timedelta, timezone
 import queue
 import threading
 import time
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from audio.shared_source import AudioFrame, RollingAudioBuffer
 from audio.waveform import get_waveform_snapshot_float32
 from config import DetectionRuntimeConfig
 from detection import action_needed
-from detection.evidence import AcousticEvidence, FinalizedIncident, TextEvidence
+from detection.evidence import (
+    AcousticEvidence,
+    AlertUpdate,
+    FinalizedIncident,
+    TextEvidence,
+)
 from detection.fusion import (
     fuse_event_evidence,
     is_time_linked,
@@ -42,6 +47,15 @@ class ActiveIncident:
     # Threat fast lane: close at the deadline without waiting for pending
     # utterances (their Claude calls) that arrived earlier.
     urgent: bool = False
+    # Early alert: what was already sent for this event (alert + updates).
+    emitted: bool = False
+    sent_level: str = "LOW"
+    sent_terms: tuple = ()
+    sent_count: int = 0
+    update_seq: int = 0
+    # A8: this incident's HIGH is counted once in the repeated-HIGH tracker.
+    high_observed: bool = False
+    repeat_reasons: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +118,8 @@ class EventCoordinator:
         self._recent_reactions = deque(maxlen=self.config.evidence_history_size)
         # A8: HIGH alerts from this box, for "repeated HIGH" action_needed.
         self._action_tracker = action_needed.RepeatedHighTracker()
+        # Set on every state change so the runtime's close timer re-plans.
+        self._wake = threading.Event()
 
     @property
     def active_incident(self):
@@ -319,6 +335,7 @@ class EventCoordinator:
                     active = self._new_active(trigger_type, wall_time, evidence_time)
                     self._attach(active, evidence)
                     self._after_attach(active, evidence, evidence_time)
+                    dispatch.extend(self._emit_locked(active, effective_now))
                     dispatch.extend(
                         self._finalize_due_locked(effective_now)
                     )
@@ -341,6 +358,8 @@ class EventCoordinator:
                 if joined and self._extends_incident(active, evidence):
                     self._extend(active, evidence_time)
                 self._after_attach(active, evidence, evidence_time)
+                if joined and isinstance(evidence, TextEvidence):
+                    dispatch.extend(self._emit_locked(active, effective_now))
                 dispatch.extend(
                     self._finalize_due_locked(effective_now)
                 )
@@ -349,6 +368,7 @@ class EventCoordinator:
                     joined=joined,
                     finalized=tuple(dispatch),
                 )
+            self._wake.set()
         self._dispatch(dispatch)
         return result
 
@@ -435,6 +455,7 @@ class EventCoordinator:
             self._pending_arrivals.append(float(observed_monotonic))
             if reaction is not None:
                 self._remember_reaction(reaction)
+            self._wake.set()
 
     def _remember_reaction(self, evidence):
         if evidence.qualifies_to_open or not getattr(evidence, "victim_reaction", False):
@@ -520,10 +541,30 @@ class EventCoordinator:
             and item.observed_monotonic not in own
         )
 
-    def _finalize_locked(self, final_monotonic, *, reactions_until=None):
-        active = self._active
-        if active is None:
-            raise RuntimeError("there is no active incident")
+    def _action_reasons(self, active, fusion, final_monotonic):
+        """A8 reasons; an incident's HIGH counts once in the repeat tracker."""
+
+        record = fusion.level == "HIGH" and not active.high_observed
+        reasons = action_needed.decide(
+            fusion.level, fusion.term_categories, fusion.supporting_evidence,
+            self._action_tracker if record else None, final_monotonic,
+        )
+        if record and action_needed.NEEDS_REVIEW_MARKER not in tuple(
+            fusion.supporting_evidence
+        ):
+            active.high_observed = True
+            active.repeat_reasons = tuple(
+                r for r in reasons if r.startswith("repeated HIGH")
+            )
+        elif fusion.level == "HIGH" and active.repeat_reasons and (
+            action_needed.NEEDS_REVIEW_MARKER not in tuple(fusion.supporting_evidence)
+        ):
+            reasons = list(dict.fromkeys(list(reasons) + list(active.repeat_reasons)))
+        return reasons
+
+    def _build_locked(self, active, final_monotonic, *, reactions_until=None, keep_audio):
+        """Fuse the incident as it stands. Returns (incident or None, fusion)."""
+
         duration = max(0.0, final_monotonic - active.trigger_monotonic)
         reactions = self._reactions_for(
             active, final_monotonic if reactions_until is None else reactions_until,
@@ -535,19 +576,8 @@ class EventCoordinator:
             config=self.config,
         )
         if not fusion.deliver:
-            # No qualifying text (sound only): never sent, and nothing is
-            # recorded for the duplicate guard.
-            active.audio_context.clear()
-            self._active = None
-            print(
-                f"[INCIDENT] suppressed event={active.event_id} "
-                f"reasons={','.join(fusion.reasons)}"
-            )
-            return None
-        action_reasons = action_needed.decide(
-            fusion.level, fusion.term_categories, fusion.supporting_evidence,
-            self._action_tracker, final_monotonic,
-        )
+            return None, fusion
+        action_reasons = self._action_reasons(active, fusion, final_monotonic)
         # Markers first so an over-long evidence list never summarizes them away.
         supporting_evidence = tuple(dict.fromkeys(
             action_needed.evidence(action_reasons) + tuple(fusion.supporting_evidence)
@@ -567,8 +597,9 @@ class EventCoordinator:
             else ()
         )
         pcm = None
-        active.audio_context.clear()
-        finalized = FinalizedIncident(
+        if not keep_audio:
+            active.audio_context.clear()
+        incident = FinalizedIncident(
             event_id=active.event_id,
             trigger_type=active.trigger_type,
             triggered_at=active.triggered_at,
@@ -585,6 +616,98 @@ class EventCoordinator:
             summary=fusion.summary,
             tone=fusion.tone,
         )
+        return incident, fusion
+
+    @staticmethod
+    def _incident_terms(incident):
+        return tuple(dict.fromkeys(
+            term
+            for item in incident.text_evidence
+            if item.qualifies_to_open
+            for term in item.decision_terms
+        ))
+
+    @staticmethod
+    def _qualifying_count(incident):
+        return sum(1 for item in incident.text_evidence if item.qualifies_to_open)
+
+    def _emit_locked(self, active, now):
+        """Early alert: send the first decided hit now, later hits as updates."""
+
+        if not self.config.early_alert:
+            return []
+        if not any(item.qualifies_to_open for item in active.text_evidence):
+            return []
+        final_time = min(max(now, active.trigger_monotonic), active.hard_deadline)
+        incident, _ = self._build_locked(
+            active, final_time, reactions_until=final_time, keep_audio=True,
+        )
+        if incident is None:
+            return []
+        if not active.emitted:
+            active.emitted = True
+            active.sent_level = incident.severity
+            active.sent_terms = self._incident_terms(incident)
+            active.sent_count = self._qualifying_count(incident)
+            print(
+                f"[INCIDENT] early_alert event={incident.event_id} "
+                f"severity={incident.severity} incident_open=true"
+            )
+            return [incident]
+        update = self._update_for(active, incident)
+        return [update] if update is not None else []
+
+    def _update_for(self, active, incident):
+        terms = self._incident_terms(incident)
+        count = self._qualifying_count(incident)
+        added = tuple(t for t in terms if t not in active.sent_terms)
+        higher = SEVERITY_ORDER[incident.severity] > SEVERITY_ORDER[active.sent_level]
+        if SEVERITY_ORDER[incident.severity] < SEVERITY_ORDER[active.sent_level]:
+            print(
+                f"[INCIDENT] update_kept_level event={active.event_id} "
+                f"sent={active.sent_level} now={incident.severity}"
+            )
+        if not added and count <= active.sent_count and not higher:
+            return None
+        active.update_seq += 1
+        active.sent_terms = tuple(active.sent_terms) + added
+        active.sent_count = max(active.sent_count, count)
+        if higher:
+            active.sent_level = incident.severity
+        update = AlertUpdate(
+            event_id=active.event_id,
+            update_id=str(uuid5(
+                NAMESPACE_URL, f"echosense:{active.event_id}:update:{active.update_seq}",
+            )),
+            sequence=active.update_seq,
+            added_terms=added,
+            count=active.sent_count,
+            severity=incident.severity if higher else None,
+        )
+        print(
+            f"[INCIDENT] update event={update.event_id} seq={update.sequence} "
+            f"added_terms={len(added)} count={update.count} "
+            f"severity={update.severity or 'unchanged'}"
+        )
+        return update
+
+    def _finalize_locked(self, final_monotonic, *, reactions_until=None):
+        active = self._active
+        if active is None:
+            raise RuntimeError("there is no active incident")
+        finalized, fusion = self._build_locked(
+            active, final_monotonic, reactions_until=reactions_until, keep_audio=False,
+        )
+        if finalized is None:
+            # No qualifying text (sound only): never sent, and nothing is
+            # recorded for the duplicate guard.
+            active.audio_context.clear()
+            self._active = None
+            print(
+                f"[INCIDENT] suppressed event={active.event_id} "
+                f"reasons={','.join(fusion.reasons)}"
+            )
+            return None
         self._active = None
         if finalized.text_evidence:
             self._last_text_incident = ClosedTextIncident(
@@ -611,7 +734,37 @@ class EventCoordinator:
             f"emotion={getattr(tone, 'emotion_label', 'unknown')} "
             f"reason=\"{finalized.summary}\""
         )
+        if active.emitted:
+            # The alert already went out: send only what changed since.
+            return self._update_for(active, finalized)
         return finalized
+
+    def next_due(self, now=None):
+        """Monotonic time the active incident may close next, or None."""
+
+        with self._lock:
+            active = self._active
+            if active is None:
+                return None
+            current = self._monotonic_clock() if now is None else float(now)
+            due = min(active.close_deadline, active.hard_deadline)
+            if (
+                current >= due
+                and not active.urgent
+                and self._waiting_for_arrival(active, current)
+            ):
+                # Held open for a pending utterance: its submit wakes us.
+                due = active.hard_deadline
+            return due
+
+    def wait_until_due(self, max_wait=1.0):
+        """Block until the next close is due or the state changes (no polling)."""
+
+        self._wake.clear()
+        due = self.next_due()
+        timeout = max_wait if due is None else max(0.0, min(max_wait, due - self._monotonic_clock()))
+        if timeout > 0:
+            self._wake.wait(timeout)
 
     def _dispatch(self, finalized):
         if self.finalizer is None:
@@ -659,6 +812,7 @@ class EventCoordinator:
                 self._active.audio_context.clear()
                 self._active = None
             self._closed = True
+        self._wake.set()
         return finalized
 
 

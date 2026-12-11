@@ -163,16 +163,27 @@ def deliver_alert_payload(
             error_type="device_identity_mismatch",
         )
 
-    request_post = post or _SESSION.post
+    return _post_and_classify(
+        post or _SESSION.post,
+        f"{api_url}/alerts/",
+        payload,
+        {
+            "X-EchoSense-Device-Id": device_id,
+            "X-EchoSense-Device-Key": device_key,
+            "Idempotency-Key": stable_event_id,
+        },
+        request_timeout,
+    )
+
+
+def _post_and_classify(request_post, url, payload, headers, request_timeout):
+    """One POST; classify the acknowledgement like an alert delivery."""
+
     try:
         response = request_post(
-            f"{api_url}/alerts/",
+            url,
             json=payload,
-            headers={
-                "X-EchoSense-Device-Id": device_id,
-                "X-EchoSense-Device-Key": device_key,
-                "Idempotency-Key": stable_event_id,
-            },
+            headers=headers,
             timeout=request_timeout,
         )
     except requests.Timeout:
@@ -234,6 +245,55 @@ def deliver_alert_payload(
         RETRYABLE,
         http_status=status,
         error_type=f"unexpected_http_{status}",
+    )
+
+
+
+def deliver_alert_update(
+    payload,
+    *,
+    api_url=API_URL,
+    timeout=10.0,
+    device_id=ECHOSENSE_DEVICE_ID,
+    device_key=ECHOSENSE_DEVICE_KEY,
+    post=None,
+) -> DeliveryResult:
+    """One POST /alerts/{event_id}/update attempt (later hits of a sent alert).
+
+    Body: update_id, added_terms, count and, only when higher than every
+    level sent before, severity. ``update_id`` is also the Idempotency-Key
+    and X-EchoSense-Update-Id header, so retries are safe.
+    """
+
+    normalized_device_id = str(device_id or "").strip()
+    normalized_device_key = str(device_key or "").strip()
+    if not normalized_device_id or not normalized_device_key:
+        return DeliveryResult(AUTHENTICATION, error_type="device_credentials_missing")
+    if not _valid_backend_url(api_url):
+        return DeliveryResult(RETRYABLE, error_type="backend_url_invalid")
+    try:
+        event_id = normalize_event_id(payload.get("event_id"))
+        update_id = normalize_event_id(payload.get("update_id"))
+    except (AttributeError, AlertPayloadValidationError):
+        return DeliveryResult(PERMANENT, error_type="invalid_alert_update")
+    body = {
+        "update_id": update_id,
+        "added_terms": [str(t)[:100] for t in payload.get("added_terms") or ()][:50],
+        "count": int(payload.get("count") or 0),
+    }
+    if payload.get("severity"):
+        body["severity"] = str(payload["severity"]).lower()
+    return _post_and_classify(
+        post or _SESSION.post,
+        f"{api_url}/alerts/{event_id}/update",
+        body,
+        {
+            "X-EchoSense-Device-Id": device_id,
+            "X-EchoSense-Device-Key": device_key,
+            "Idempotency-Key": update_id,
+            "X-EchoSense-Update-Id": update_id,
+        },
+        float(timeout),
     )
 
 

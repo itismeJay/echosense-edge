@@ -13,6 +13,9 @@ Settings (edge.env or environment):
   ECHOSENSE_SEMANTIC_MODEL     default claude-haiku-5-5
                                (anthropic/claude-haiku-5.5 on OpenRouter)
   ECHOSENSE_SEMANTIC_TIMEOUT_S default 4
+  ECHOSENSE_SEMANTIC_REASON    off (default): minimal JSON, no "reason"
+                               sentence (about half the output tokens);
+                               on: also ask for the teacher-facing reason
 """
 
 from __future__ import annotations
@@ -140,6 +143,21 @@ OUTPUT_SCHEMA = {
     "required": ["label", "targeted", "victim_distress", "confidence", "reason"],
     "additionalProperties": False,
 }
+# Minimal answer: the four fields fusion reads. The system prompt (cached) is
+# unchanged; "reason" is generated last, so dropping it cannot change the
+# fields before it.
+MINIMAL_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        key: value for key, value in OUTPUT_SCHEMA["properties"].items()
+        if key != "reason"
+    },
+    "required": [key for key in OUTPUT_SCHEMA["required"] if key != "reason"],
+    "additionalProperties": False,
+}
+# Output budget: minimal JSON uses ~33 tokens, with reason ~60-75.
+MINIMAL_MAX_TOKENS = 64
+REASON_MAX_TOKENS = 200
 
 SYSTEM_PROMPT = """You classify one transcribed utterance from a Grade 6 classroom (pupils aged 11-12) in Davao City, Philippines. Pupils speak mainly Davao Bisaya (Davaoeño Cebuano), code-switching into Tagalog and English, often within one sentence. When the language or a word's meaning is unclear, interpret it as Bisaya first, then Tagalog, then English (for example "ka" is Bisaya "you", "tika"/"taka" is "I ... you", "nimo"/"imong" is "your", "dili"/"ayaw" negate). The transcript comes from speech recognition, so expect misspellings, missing punctuation and joined or split words. A teacher reads your result to decide whether to check on a pupil: protect the listener, but do not brand friendly talk as bullying.
 
@@ -255,8 +273,9 @@ def parse_judgement(text, *, model_id, latency_ms=0.0, input_tokens=0, output_to
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("judgement is not an object")
-    expected = set(OUTPUT_SCHEMA["required"])
-    if set(data) != expected:
+    if set(data) not in (
+        set(OUTPUT_SCHEMA["required"]), set(MINIMAL_OUTPUT_SCHEMA["required"]),
+    ):
         raise ValueError("judgement keys do not match the schema")
     label = data["label"]
     if label not in LLM_LABELS:
@@ -270,10 +289,11 @@ def parse_judgement(text, *, model_id, latency_ms=0.0, input_tokens=0, output_to
     confidence = float(confidence)
     if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
         raise ValueError("confidence is outside 0-1")
-    if not isinstance(data["reason"], str):
+    raw_reason = data.get("reason", "")
+    if not isinstance(raw_reason, str):
         raise ValueError("reason is not a string")
     # Haiku sometimes leaks JSON punctuation into the text ("...not banter.}").
-    reason = " ".join(data["reason"].split()).rstrip('} ')
+    reason = " ".join(raw_reason.split()).rstrip('} ')
     reason = reason[:MAX_REASON_CHARS]
     return LLMJudgement(
         status="classified",
@@ -293,7 +313,8 @@ class ClaudeSemanticClient:
     """Thin wrapper over the Anthropic SDK; ``client`` is injectable for tests."""
 
     def __init__(self, *, api_key=None, model=DEFAULT_MODEL, timeout_s=DEFAULT_TIMEOUT_S,
-                 client=None, auth_token=None, base_url=None, extra_body=None):
+                 client=None, auth_token=None, base_url=None, extra_body=None,
+                 with_reason=False):
         if client is None:
             import anthropic
 
@@ -307,12 +328,15 @@ class ClaudeSemanticClient:
         self._client = client
         self.model = model
         self.extra_body = dict(extra_body or {})
+        self.with_reason = bool(with_reason)
+        self.schema = OUTPUT_SCHEMA if self.with_reason else MINIMAL_OUTPUT_SCHEMA
+        self.max_tokens = REASON_MAX_TOKENS if self.with_reason else MINIMAL_MAX_TOKENS
 
     def classify(self, item: SemanticInput) -> LLMJudgement:
         started = time.perf_counter()
         response = self._client.messages.create(
             model=self.model,
-            max_tokens=200,
+            max_tokens=self.max_tokens,
             system=[{
                 "type": "text",
                 "text": SYSTEM_PROMPT,
@@ -322,7 +346,7 @@ class ClaudeSemanticClient:
             thinking={"type": "disabled"},
             output_config={
                 "effort": "low",
-                "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA},
+                "format": {"type": "json_schema", "schema": self.schema},
             },
             messages=[{"role": "user", "content": build_user_message(item)}],
             **({"extra_body": self.extra_body} if self.extra_body else {}),
@@ -386,6 +410,9 @@ class SemanticGate:
         except ValueError:
             timeout_s = DEFAULT_TIMEOUT_S
         timeout_s = min(30.0, max(0.5, timeout_s))
+        with_reason = str(source.get("ECHOSENSE_SEMANTIC_REASON") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
         reason = ""
         if mode != "off" and client is None:
             if not anthropic_key and not openrouter_key:
@@ -399,10 +426,12 @@ class SemanticGate:
                             model=model,
                             timeout_s=timeout_s,
                             extra_body={"provider": dict(OPENROUTER_PROVIDER)},
+                            with_reason=with_reason,
                         )
                     else:
                         client = ClaudeSemanticClient(
                             api_key=anthropic_key, model=model, timeout_s=timeout_s,
+                            with_reason=with_reason,
                         )
                 except Exception as exc:  # SDK missing or bad configuration
                     reason = f"client_error:{type(exc).__name__}"

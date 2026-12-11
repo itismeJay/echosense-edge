@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from config import DASHBOARD_TEST_MODE, ECHOSENSE_DEVICE_ID
-from detection.evidence import FinalizedIncident
+from detection.evidence import AlertUpdate, FinalizedIncident
 from sender.http_client import send_alert
 
 
@@ -206,3 +206,30 @@ def enqueue_finalized_incident(
         device_identifier=device_identifier,
         dashboard_test_mode=dashboard_test_mode,
     )))
+
+
+def alert_update_payload(update: AlertUpdate) -> dict:
+    """Outbox body of one alert update (no transcript, no audio)."""
+
+    if not isinstance(update, AlertUpdate):
+        raise TypeError("update must be AlertUpdate")
+    payload = {
+        "event_id": update.event_id,
+        "update_id": update.update_id,
+        "sequence": int(update.sequence),
+        "added_terms": list(update.added_terms)[:50],
+        "count": int(update.count),
+    }
+    if update.severity:
+        payload["severity"] = update.severity
+    return payload
+
+
+def enqueue_alert_update(update: AlertUpdate, *, enqueue=None):
+    """SQLite-enqueue one alert update behind its alert."""
+
+    if enqueue is None:
+        from sender.delivery import get_alert_delivery_service
+
+        enqueue = get_alert_delivery_service().enqueue_update
+    return bool(enqueue(alert_update_payload(update)))
